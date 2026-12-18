@@ -54,3 +54,7 @@ CUDA_VISIBLE_DEVICES="" .venv/bin/python -m pytest -q \
 ## 来源
 
 基于 [HybridRobotics/SuperMimic](https://github.com/HybridRobotics/supermimic/tree/5fb92297ab4fe3d86629d9f0c635334791bb0d5f) 修改，保留 [Apache-2.0 许可证](LICENSE)。本分支增加了羽毛球仿真与训练模块、空间跟踪表示、训练与导出入口改动、测试和实验说明。配套依赖使用 [mjlab_research](https://github.com/HybridRobotics/mjlab_research)。外部数据、模型和依赖请按各自来源的使用条件获取。
+
+## 联合训练实验
+
+[教师动作蒸馏、残差 PPO 和原生双机验证](BRIDGE.md)

@@ -84,6 +84,9 @@ class SwingActor:
     def load(cls,p,file):
         state=torch.load(file,weights_only=True,map_location='cpu')
         c=state['config']
+        if c.get('bridge_version')==1:
+            from .g1_bridge_native import BridgeActor
+            return BridgeActor(p,state)
         if c['hand']!=p.hand:
             raise ValueError('Policy is for a different racket hand')
         if c['width']!=189 or np.shape(c['action_scale'])!=(29,):

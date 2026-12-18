@@ -183,7 +183,7 @@ class Strokes:
 
 
 class Swings:
-    def __init__(self,args):
+    def __init__(self,args,bank_factory=Strokes):
         import mujoco_warp as mw
         from .mimic_motor import build
         self.args=args
@@ -195,7 +195,7 @@ class Swings:
         self.m,self.d,mot=m,d,w=build(args.hand,self.dt)
         m.opt.iterations=60
         m.opt.tolerance=1.e-6
-        self.bank=b=Strokes(args,m,d,dev)
+        self.bank=b=bank_factory(args,m,d,dev)
         self.feeds=None
         self.measured=getattr(args,'measured',False)
         if self.measured and not getattr(args,'feeds',None):
@@ -223,7 +223,7 @@ class Swings:
         self.rot=wp.zeros((n,1),dtype=wp.mat33,device='cuda:0')
         with wp.ScopedStream(self.stream):
             self.model=mw.put_model(m)
-            self.data=data=mw.put_data(m,d,nworld=n,nconmax=96,njmax=768)
+            self.data=data=mw.put_data(m,d,nworld=n,nconmax=getattr(args,'nconmax',96),njmax=getattr(args,'njmax',768))
             mw.forward(self.model,data)
             mw.step(self.model,data)
             mw.fwd_kinematics(self.model,data)
@@ -259,13 +259,19 @@ class Swings:
         self.reset(0.,args.seed)
         self.width=self.observe(0)[0].shape[1]
 
+    def sample_indices(self,rng):
+        return torch.randint(self.bank.n,(self.n,),generator=rng,device=self.device)
+
+    def initial_control(self,ix):
+        return self.bank.u[ix,0]
+
     @torch.no_grad()
     def reset(self,amplitude,seed):
         import mujoco_warp as mw
         b=self.bank
         rng=torch.Generator(device=self.device)
         rng.manual_seed(seed)
-        self.idx=ix=torch.randint(b.n,(self.n,),generator=rng,device=self.device)
+        self.idx=ix=self.sample_indices(rng)
         if self.feeds is not None:
             self.sample=self.feeds.draw(self.n,rng)
             mask=torch.rand((self.n,),device=self.device,generator=rng)<self.args.share
@@ -287,7 +293,7 @@ class Swings:
         self.v[:,:3]+=.04*noise(3)
         for a in self.clear:
             a.zero_()
-        self.ctrl[:,self.act]=b.u[ix,0]
+        self.ctrl[:,self.act]=self.initial_control(ix)
         self.mass.copy_(b.mass[ix])
         self.record.zero_()
         self.last.zero_()
@@ -318,15 +324,18 @@ class Swings:
                 b.nominal[ix,self.args.lead],b.normals[ix,self.args.lead],self.start,self.arrival,
                 self.desired,self.ball,self.args.lead-k)
 
-    @torch.no_grad()
-    def advance(self,k,dx,raw):
-        b=self.bank
-        ix=self.idx
-        was=self.record[:,0]>.5
-        a=raw.tanh()
+    def command(self,k,dx,a):
+        b,ix=self.bank,self.idx
         feedback=torch.bmm(b.K[ix,k],dx[:,:,None])[:,:,0]
         correction=feedback.clamp(-.6*self.span,.6*self.span)
-        self.ctrl[:,self.act]=b.u[ix,k]+correction+self.scale*a
+        return b.u[ix,k]+correction+self.scale*a
+
+    @torch.no_grad()
+    def advance(self,k,dx,raw):
+        b,ix=self.bank,self.idx
+        was=self.record[:,0]>.5
+        a=raw.tanh()
+        self.ctrl[:,self.act]=self.command(k,dx,a)
         wp.capture_launch(self.graph,stream=self.stream)
         self.broken|=(self.overflow&self.mask).ne(0)
         axis=self.matrix[:,:,2]*b.sign[ix,None]
@@ -364,7 +373,7 @@ class Swings:
         inside=clear&(depth>0.)&(depth<=6.7)&(f[:,10].abs()<=2.59)
         error=(self.record[:,4:7]-self.desired).norm(dim=1)
         if self.broken.any() or not self.record.isfinite().all() or not self.q.isfinite().all():
-            raise ArithmeticError('Invalid Warp rollout')
+            raise ArithmeticError(f'Invalid Warp rollout: overflow={int(self.broken.sum())}, finite q={bool(self.q.isfinite().all())}, finite hits={bool(self.record.isfinite().all())}')
         stats=torch.stack([hit.float(),clear.float(),inside.float(),(hit&(error<1.)).float(),
                            (error*hit).sum().expand_as(error)/hit.sum().clamp_min(1.),
                            self.min_gap]).mean(1)
