@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>G1 羽毛球 · 计分对局</title>
+<style>
+:root{color-scheme:dark;--bg:#07111d;--card:#0e1d2c;--line:#273c4c;--muted:#a8bcca;--ink:#e7f4fb;--blue:#30d9fd;--red:#ff8d5e;--lime:#ddfc82}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.52 system-ui,"Noto Sans CJK SC","Microsoft Yahei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1500px;padding:0 3.2vw 36px;margin:auto}
+h1,h2,p{margin:0}h1{font-size:clamp(19px,1.6vw,24px);font-weight:620}
+h2{font-size:17px}
+a,button,select{color:inherit;font:inherit}
+a{color:var(--blue);text-decoration:none}
+button,select{cursor:pointer;min-height:37px;padding:6px 12px;border:1px solid #385063;border-radius:7px;background:#102434}
+button:hover,select:hover{background:#183446}
+button:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid var(--lime);outline-offset:2px}
+button[disabled]{opacity:.35;cursor:auto}
+select{max-width:100%}
+.muted,small,footer{color:var(--muted)}small,footer{font-size:13px}
+header,.row,.tools,.head,.band,.current,.books,.scoreline{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.head,.band,.current,.books{justify-content:space-between}
+header{padding:20px 0 16px;border-bottom:1px solid var(--line)}
+.logo{font-size:18px;font-weight:900;font-style:italic;letter-spacing:-.7px;color:#0a1720;border-radius:4px;background:var(--lime);padding:1px 8px 2px}
+.band{padding:18px 0}
+#title{font-size:clamp(18px,1.6vw,23px);font-weight:660}
+.left,.right{color:var(--blue)}.right{color:var(--red)}
+.scoreline{font-size:15px;gap:10px}
+.scoreline strong{font-size:31px;line-height:1}
+.sep{height:22px;border-left:1px solid #4a6072;transform:rotate(17deg);margin:0 6px}
+.board{display:grid;grid-template-columns:minmax(0,1fr) minmax(244px,23.5%);gap:17px;align-items:stretch}
+.stage,.panel,.details{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.panel{display:flex;flex-direction:column;min-height:0}
+.panel .head,.books{padding:14px 16px}
+#list{overflow-y:auto;overscroll-behavior:contain;flex:1;height:0;scrollbar-color:#466073 var(--card);scrollbar-width:thin}
+#list button{display:grid;align-items:center;grid-template-columns:44px minmax(0,1fr) 51px;gap:12px;width:100%;text-align:left;border:none;border-top:1px solid #203445;border-radius:0;padding:10px 13px;background:none}
+#list button:hover{background:#152c3e}
+#list button[aria-current=true]{background:#193149;box-shadow:inset 3px 0 var(--lime)}
+#list i{display:block;min-width:3px;background:currentColor;height:4px;border-radius:6px;opacity:.65;margin-top:6px}
+#list b{font-size:16px;font-weight:600}
+#list .shots{text-align:right;font-size:14px}
+.index{font-size:13px;color:#afc3d3}
+video{width:100%;aspect-ratio:16/9;background:#040e17;display:block}
+.tools{padding:10px 14px;gap:8px;justify-content:space-between}
+.tools .row{gap:6px;max-width:100%}
+#play{min-width:62px;background:var(--lime);color:#112334;font-weight:640;border-color:var(--lime)}
+#repeat[aria-pressed=true]{color:var(--lime);border-color:var(--lime)}
+#now{font-size:13px;color:var(--muted)}
+.details{margin-top:16px;padding:16px}
+#point{font-size:19px}
+#result{color:var(--lime)}
+#strokes{display:flex;flex-wrap:nowrap;gap:7px;overflow-x:auto;padding:10px 2px;scrollbar-width:thin;scrollbar-color:#496373 transparent}
+#strokes button{border:1px solid #2f4659;text-align:left;flex:none;min-width:90px;display:grid;gap:4px;padding:8px 10px}
+#strokes button[aria-current=true]{border-color:currentColor;background:#193246;box-shadow:inset 0 -2px currentColor}
+#strokes span{font-size:13px}
+#strokes small{font-size:12px}
+.facts{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-top:4px}
+.fact{background:#091724;padding:10px 12px;border-radius:8px}
+.fact strong{display:block;font-size:21px;line-height:1.6;white-space:nowrap}
+#warning{color:#ffd791;border-top:1px solid #4b4839;padding-top:10px;margin-top:14px;font-size:14px}
+#statement{margin-top:6px}
+footer{display:grid;gap:9px;margin-top:16px}
+.bars{display:flex;gap:3px;height:12px;margin-top:12px}
+.bars button{min-height:12px;flex:1;border-radius:3px;padding:0;background:currentColor;border:none;opacity:.54}
+.bars button[aria-current=true]{box-shadow:0 0 0 1px #fff;opacity:1}
+#choice{min-width:200px}
+#hot{color:var(--lime)}
+@media(max-width:1010px){
+.board{grid-template-columns:minmax(0,1fr) minmax(217px,25%);gap:10px}
+#now{display:none}
+.tools button,.tools select{padding:6px 9px}
+.facts{grid-template-columns:repeat(3,1fr)}
+#list button{grid-template-columns:40px minmax(0,1fr) 42px;padding:10px 9px;gap:8px}
+}
+@media(max-width:780px){
+main{padding:0 12px 22px}.board{display:flex;flex-direction:column}
+.stage,.panel,.details{min-width:0;width:100%}
+header{gap:10px;padding:13px 0}.band{padding:12px 0;gap:6px}
+.tools{gap:7px;padding:9px}
+#list{flex:none;display:flex;overflow-x:auto;height:auto;align-items:stretch;padding:0 0 5px}
+#list button{grid-template-columns:1fr auto;flex:none;width:115px;border-right:1px solid var(--line);padding:8px 11px;gap:5px}
+#list button div{grid-column:span 2;grid-row:2}#list button div span{display:inline-block}
+.panel .head{padding:10px 12px}
+button,select{min-height:41px}
+.details{margin-top:10px;padding:11px}
+.fact{padding:7px 10px}.fact strong{font-size:18px}
+.scoreline strong{font-size:25px}#statement{font-size:13px}
+}
+@media(max-width:480px){.facts{grid-template-columns:repeat(2,1fr)}.scoreline{gap:8px}
+#choice{width:100%}.row.picker{width:100%}.tools .row{gap:5px}.tools button,.tools select{padding:5px 9px}
+#play{min-width:55px}header .row:first-child{width:100%}header .row:first-child a{margin-left:auto;font-size:13px}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="row"><span class="logo">G1</span><h1>羽毛球计分对局</h1><a href="G1回合分析.html">回合分析 ↗</a></div>
+<div class="row picker"><select id="choice" aria-label="选择对局"></select></div>
+</header>
+<div class="band">
+<div><div id="title"></div><p class="muted" id="summary"></p></div>
+<div class="scoreline"><small id="scoreHint">当前比分</small><span class="left">蓝方</span><strong class="left" id="blue">0</strong><i class="sep"></i><strong class="right" id="red">0</strong><span class="right">红方</span></div>
+</div>
+<div class="board">
+<section class="stage">
+<video id="film" controls playsinline preload="auto" aria-label="双足机器人计分对局"></video>
+<div class="tools">
+<div class="row"><button id="play">播放</button><button id="prev">上一分</button><button id="next">下一分</button><button id="repeat" aria-pressed="false">循环本分</button></div>
+<span id="now"></span>
+<div class="row"><button id="long">最长回合</button><button id="hot">最快一拍</button><select id="rate" aria-label="播放速度">
+<option value=".25">0.25 倍</option><option value=".5">0.5 倍</option><option value="1" selected>原速</option><option value="1.5">1.5 倍</option><option value="2">2 倍</option>
+</select></div></div>
+</section>
+<aside class="panel">
+<div class="head"><h2>逐分结果</h2><small>条长表示拍数</small></div>
+<div id="list" aria-label="对局各分"></div>
+</aside></div>
+<div class="bars" id="bars" aria-label="按得分方选分"></div>
+<section class="details">
+<div class="current"><h2 id="point"></h2><span id="result"></span></div>
+<p id="statement" class="muted"></p>
+<div id="strokes" aria-label="定位实际击球帧"></div>
+<div id="facts" class="facts"></div>
+<p hidden id="warning"></p>
+</section>
+<footer><div class="head"><span id="method"></span><div class="row"><a id="open">原速视频 ↗</a><a id="csv" download>下载逐拍 CSV</a></div></div>
+<p>发球后双方依据来球决策。球拍碰撞和空气阻力决定球路。每分从新的起始站姿开始，得分画面短暂停留。视频按仿真时间播放，计算耗时更长。</p>
+<p>“来球期间跑动”是从上一拍到本次击球的接球方骨盆水平路径。每分第一拍从放球时开始统计。足距是同一时间段内双脚的最大水平间距。击球类型按实际出球估计，击球高度取球托中心离地的距离。</p>
+</footer>
+</main>
+<script>
+"use strict";
+const games=/*GAMES*/;
+const get=id=>document.getElementById(id);
+const film=get('film');
+const team=id=>['蓝方','红方'][id];
+const color=id=>['left','right'][id]||'muted';
+const score=pair=>pair.join(' 比 ');
+const flag=(button,on)=>button.setAttribute('aria-current',String(on));
+function add(parent,tag,text='',cls=''){
+  const node=document.createElement(tag);
+  node.className=cls;
+  node.textContent=text;
+  parent.append(node);
+  return node;
+}
+function reveal(node,horizontal){
+  const box=node.parentElement;
+  const b=box.getBoundingClientRect(),c=node.getBoundingClientRect();
+  if(horizontal){
+    if(c.left<b.left||c.right>b.right)box.scrollLeft+=c.left-b.left-(b.width-c.width)/2;
+  }else if(c.top<b.top||c.bottom>b.bottom)box.scrollTop+=c.top-b.top-(b.height-c.height)/2;
+}
+let game,idx=-1,stroke=-2,locked=-1,cycle=0,lastFrame=-1;
+function jump(i,frame,freeze=false){
+  if(i<0||i>=game.points.length)return;
+  if(freeze)film.pause();
+  if(locked!==-1)locked=i;
+  const t=frame??game.points[i].start;
+  film.currentTime=(t+.08)/game.fps;
+  render(t);
+}
+function facts(r){
+  const root=get('facts');
+  root.replaceChildren();
+  if(!r)return;
+  const stats=[
+    ['拍后球速',r.speed.toFixed(1)+' km/h'],
+    ['击球高度',r.height.toFixed(2)+' m'],
+    ['过网余量',r.net_m===null?'未过网':(100*r.net_m).toFixed(1)+' cm'],
+    ['来球期间跑动',r.run_m.toFixed(2)+' m'],
+    ['最大足距',r.stance_width_m.toFixed(2)+' m'],
+    [r.airborne?(r.bilateral?'双脚蹬地 · 腾空':'腾空时长'):'击球时支撑',r.airborne?r.air_s.toFixed(3)+' s':'有脚着地']
+  ];
+  for(const [label,value] of stats){
+    const card=add(root,'div','','fact');
+    add(card,'small',label);
+    add(card,'strong',value);
+  }
+}
+function detail(p){
+  const i=p.n;
+  get('prev').disabled=i===0;
+  get('next').disabled=i===game.points.length-1;
+  for(const k of ['list','bars']){
+    const group=get(k);
+    for(const node of group.children)flag(node,node===group.children[i]);
+  }
+  reveal(get('list').children[i],matchMedia('(max-width:780px)').matches);
+  get('point').textContent='第 '+(i+1)+' 分  ·  '+team(p.server)+'发球';
+  get('result').textContent=p.result;
+  get('statement').textContent=p.duration.toFixed(2)+' 秒  ·  '+p.hits+' 拍  ·  '+p.cross+' 次过网'+(p.hits?'　选择一拍，暂停在触球帧。':'');
+  const warning=get('warning');
+  warning.hidden=!p.stance_warning;
+  if(p.stance_warning){
+    const f=p.feet;
+    warning.textContent='发球站姿未通过复核。双脚未同时触地的采样点有 '+f.without_both_feet+' 个，最大脚部位移 '+(1000*f.max_foot_shift_m).toFixed(1)+' 毫米。保留仿真原比分。';
+  }
+  const root=get('strokes');
+  root.replaceChildren();
+  for(const r of p.rows){
+    const b=add(root,'button','',color(r.side));
+    add(b,'small',r.number+'  ·  '+team(r.side));
+    add(b,'span',r.shot);
+    add(b,'small',r.time.toFixed(2)+' s');
+    b.onclick=()=>jump(i,r.frame,true);
+  }
+  root.scrollLeft=0;
+  stroke=-2;
+}
+function render(frame){
+  if(lastFrame===frame)return;
+  lastFrame=frame;
+  const points=game.points;
+  let i=points.findIndex(p=>frame<p.end);
+  if(i<0)i=points.length-1;
+  const p=points[i];
+  if(idx!==i){idx=i;detail(p)}
+  const decided=frame>=p.decided;
+  const tally=decided?p.after:p.before;
+  get('blue').textContent=tally[0];
+  get('red').textContent=tally[1];
+  get('scoreHint').textContent=decided?'本分结束':'当前比分';
+  get('now').textContent='第 '+(i+1)+' 分  ·  '+Math.min(p.duration,(frame-p.start)/game.fps).toFixed(1)+' s';
+  const next=p.rows.findIndex(row=>row.frame>frame);
+  const j=(next===-1?p.rows.length:next)-1;
+  if(j!==stroke){
+    const group=get('strokes');
+    if(stroke>=0)flag(group.children[stroke],false);
+    stroke=j;
+    if(j>=0){flag(group.children[j],true);reveal(group.children[j],true)}
+    facts(p.rows[j]);
+  }
+}
+function tick(){
+  if(!game||film.readyState===0)return;
+  const f=Math.floor(film.currentTime*game.fps+1e-5);
+  if(locked!==-1&&!film.seeking){
+    const section=game.points[locked];
+    if(f<section.start||f>=section.end){
+      jump(locked);
+      if(film.ended)start();
+      return;
+    }
+  }
+  render(f);
+}
+function animation(){
+  cancelAnimationFrame(cycle);
+  tick();
+  if(!film.paused)cycle=requestAnimationFrame(animation);
+}
+function start(){
+  if(film.ended)jump(locked<0?0:locked);
+  film.play().catch(error=>{if(error.name!=='AbortError')get('now').textContent='请使用原速视频链接'});
+}
+function change(){
+  film.pause();
+  game=games[get('choice').selectedIndex];
+  idx=-1;lastFrame=-1;locked=-1;
+  get('repeat').setAttribute('aria-pressed','false');
+  film.src=game.clip;
+  film.defaultPlaybackRate=Number(get('rate').value);
+  film.playbackRate=film.defaultPlaybackRate;
+  get('open').href=game.clip;
+  get('csv').href=game.csv;
+  const pts=game.points;
+  get('title').textContent=(game.completed?'全局结束':'阶段记录')+'　'+score(game.scores);
+  get('summary').textContent=pts.length+' 分  ·  '+game.hits+' 拍  ·  '+game.cross+' 次过网  ·  仿真 '+game.duration.toFixed(1)+' 秒';
+  const misses=pts.filter(p=>p.stance_warning).length;
+  get('method').textContent=(game.strict?'发球前检查落脚与触地':'按仿真球路计分')+'  ·  '+(misses?'有 '+misses+' 分发球站姿未通过复核':'发球站姿已复核');
+  get('list').replaceChildren();get('bars').replaceChildren();
+  let longest=pts.reduce((a,b)=>a.hits>=b.hits?a:b),fastest=null;
+  for(const p of pts){
+    const i=p.n;
+    const b=add(get('list'),'button');
+    add(b,'span','第'+(i+1)+'分','index');
+    const tally=add(b,'div');
+    add(tally,'b',score(p.after),color(p.winner));
+    add(tally,'i','',color(p.winner)).style.width=100*p.hits/Math.max(1,longest.hits)+'%';
+    add(b,'span',p.hits+' 拍','shots');
+    const bar=add(get('bars'),'button','',color(p.winner));
+    const title='第 '+(i+1)+' 分，'+p.result+'，'+p.hits+' 拍';
+    bar.title=b.title=title;
+    bar.setAttribute('aria-label',title);
+    b.onclick=bar.onclick=()=>jump(i);
+    for(const row of p.rows)if(!fastest||row.speed>fastest.speed)fastest={i,...row};
+  }
+  get('long').onclick=()=>jump(longest.n);
+  get('hot').disabled=!fastest;
+  get('hot').onclick=()=>jump(fastest.i,fastest.frame,true);
+  render(0);
+}
+for(const g of games)add(get('choice'),'option',g.name);
+get('choice').onchange=change;
+get('rate').onchange=()=>film.playbackRate=Number(get('rate').value);
+get('play').onclick=()=>film.paused?start():film.pause();
+get('prev').onclick=()=>jump(idx-1);
+get('next').onclick=()=>jump(idx+1);
+get('repeat').onclick=()=>{
+  locked=locked===-1?idx:-1;
+  get('repeat').setAttribute('aria-pressed',String(locked!==-1));
+};
+film.onplay=()=>{get('play').textContent='暂停';animation()};
+film.onpause=()=>{get('play').textContent='播放';animation()};
+film.onended=()=>{if(locked!==-1){jump(locked);start()}};
+film.onratechange=()=>get('rate').value=Array.from(get('rate').options).find(o=>Number(o.value)===film.playbackRate)?.value||'1';
+film.onloadedmetadata=film.onseeked=film.ontimeupdate=tick;
+change();
+</script>
+</body>
+</html>
