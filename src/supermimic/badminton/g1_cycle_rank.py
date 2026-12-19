@@ -260,10 +260,15 @@ def train(cfg):
         from .g1_cycle_stride import catalogue, inputs
 
         stride = catalogue(cfg.stride_model, cfg.stride_steps, names)
+        if getattr(cfg, "push_prior", None):
+            from .g1_cycle_pushprior import index_table
+
+            stride["pressure"] = index_table(cfg.push_prior, names, stride["steps"])
+            record["measured_pairs"] = int(stride["pressure"][..., 0].sum())
         gpu = {k: v.to(device) for k, v in stride.items()}
         extra = inputs(raw, torch.as_tensor(idx, device=device), gpu)
         x = torch.cat([x, extra], 1)
-    elif getattr(cfg, "stride_steps", None):
+    elif getattr(cfg, "stride_steps", None) or getattr(cfg, "push_prior", None):
         raise ValueError("Step metadata requires --stride-model")
     y = torch.as_tensor(y, device=device, dtype=torch.float32)
     i, tr, va, *comparisons = [torch.as_tensor(z, device=device) for z in (idx, train_ids, valid_ids, *cmp)]
@@ -337,6 +342,7 @@ if __name__ == "__main__":
         "--stride-model", type=Path, help="Frozen body controller for estimating approach length and speed"
     )
     p.add_argument("--stride-steps", type=Path, nargs="+", default=[])
+    p.add_argument("--push-prior", type=Path, help="No-ball step and takeoff measurements for ranking")
     p.add_argument("--hidden", type=int, default=128)
     p.add_argument("--members", type=int, default=4)
     p.add_argument("--epochs", type=int, default=96)

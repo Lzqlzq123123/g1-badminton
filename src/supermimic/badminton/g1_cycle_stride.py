@@ -121,13 +121,16 @@ def inputs(x, ids, table):
     shift = x[:, 29:31]
     steps = table["steps"]
     peak = torch.zeros_like(x[:, 0])
+    idx = torch.zeros_like(ids)
+    matched = torch.zeros_like(ids, dtype=torch.bool)
     if len(steps):
         key = x[:, [0, 29, 30, 37]]
         # Compare signed offsets, duration and side. If a new step is not
         # in the table, use the stroke peak without claiming extra speed.
         error = (key[:, None] - steps[None, :, :4]).abs().amax(2)
         diff, idx = error.min(1)
-        peak = torch.where(diff < 1.0e-5, steps[idx, 4], peak)
+        matched = diff < 1.0e-5
+        peak = torch.where(matched, steps[idx, 4], peak)
     move = body[:, :2]
     combined = (shift + move).norm(dim=1)
     maximum = torch.maximum(body[:, 2], peak)
@@ -146,4 +149,9 @@ def inputs(x, ids, table):
         ((combined - 0.8) / 0.08).sigmoid(),
         combined / (x[:, 1] + x[:, 37]).clamp_min(0.04),
     ]
-    return torch.cat([torch.stack(ratios, 1), body], 1)
+    features = [torch.stack(ratios, 1), body]
+    if "pressure" in table:
+        from .g1_cycle_pushprior import lookup
+
+        features.append(lookup(table["pressure"], x, ids, idx, matched))
+    return torch.cat(features, 1)

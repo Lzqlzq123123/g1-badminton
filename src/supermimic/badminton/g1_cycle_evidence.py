@@ -118,7 +118,31 @@ def sequence_values(game):
     ]
 
 
-def paired(reference, result, *, samples=4000, seed=4187, sequences=False):
+LIMITS = ("self_02", "joint_10", "ground_04", "bounded", "bounded8", "bounded_both8")
+
+
+def limit_values(game):
+    """Apply named screening bands to both robots over the whole point.
+
+    Values are simulation diagnostics. They are not real-world safety limits.
+    """
+    audit = game.get("motor_audit") or []
+    if len(audit) != 2 or any(a.get("hz") != 200 for a in audit):
+        raise ValueError("Expected two complete 200 Hz contact logs")
+    measured = np.asarray([[a.get(k, np.nan) for k in (
+        "self_depth_m", "joint_excess_rad", "ground_depth_m"
+    )] for a in audit], dtype=float)
+    if not np.isfinite(measured).all() or measured.min() < 0.:
+        raise ValueError("Invalid contact or joint maximum")
+    fails = measured.max(axis=0) > [.02, .10, .04]
+    bounded = not fails.any()
+    finish = game["stable"] and game.get("fault") in ("ground", "net", "double_hit")
+    long = bool(bounded and finish and game["nets"] >= 8)
+    sides = {c["side"] for c in game["cycles"] if c["bilateral_cycle"]}
+    return [*fails.tolist(), bounded, long, long and sides == {0, 1}]
+
+
+def paired(reference, result, *, samples=4000, seed=4187, sequences=False, limits=False):
     if not reference or not result or samples <= 0:
         raise ValueError("Empty comparison")
     base, new = ({key(r): r for r in rows} for rows in (reference, result))
@@ -130,6 +154,10 @@ def paired(reference, result, *, samples=4000, seed=4187, sequences=False):
         if not match:
             raise ValueError("Sequences require full games")
         labels += SEQUENCES
+    if limits:
+        if not match:
+            raise ValueError("Two-player contact limits require full games")
+        labels += LIMITS
     groups = defaultdict(list)
     for k, a in base.items():
         b = new[k]
@@ -137,7 +165,12 @@ def paired(reference, result, *, samples=4000, seed=4187, sequences=False):
             raise ValueError("Cannot mix one-shot tests with rallies")
         if any(a.get(field) != b.get(field) for field in INITIAL):
             raise ValueError("Physical initial conditions differ for " + str(k))
-        both = [values(row, match) + (sequence_values(row) if sequences else []) for row in (a, b)]
+        both = [
+            values(row, match)
+            + (sequence_values(row) if sequences else [])
+            + (limit_values(row) if limits else [])
+            for row in (a, b)
+        ]
         groups[k[0]].append(both)
     sizes = np.array([len(g) for g in groups.values()])
     totals = np.array([np.sum(g, axis=0, dtype=np.int64) for g in groups.values()])
@@ -172,9 +205,10 @@ if __name__ == "__main__":
     p.add_argument("--samples", type=int, default=4000)
     p.add_argument("--seed", type=int, default=4187)
     p.add_argument("--sequences", action="store_true", help="Include next-return outcomes per opening")
+    p.add_argument("--limits", action="store_true", help="Report 200 Hz joint and penetration bands")
     a = p.parse_args()
     summary = paired(
-        read(a.reference), read(a.candidate), samples=a.samples, seed=a.seed, sequences=a.sequences
+        read(a.reference), read(a.candidate), samples=a.samples, seed=a.seed, sequences=a.sequences, limits=a.limits
     )
     content = json.dumps(summary, indent=2, allow_nan=False)
     if a.out:

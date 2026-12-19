@@ -6390,3 +6390,186 @@ def test_push_reward_blocks_post_impact_only_training():
     for agility, starts in [(1., "post_hit"), (0., None)]:
         with pytest.raises(ValueError, match="propulsion reward"):
             train(SimpleNamespace(every=1, agility=agility, propulsion=2., impact_states=starts))
+
+
+def test_pairing_includes_full_motor_limits_and_does_not_condition_on_success():
+    import pytest
+    from supermimic.badminton.g1_cycle_evidence import LIMITS, limit_values
+
+    a = dict(joint_excess_rad=.10, self_depth_m=.02, ground_depth_m=.04, hz=200)
+    b = dict(joint_excess_rad=.01, self_depth_m=.01, ground_depth_m=.02, hz=200)
+    game = dict(motor_audit=[a, b], stable=True, fault="ground", nets=9,
+                cycles=[dict(bilateral_cycle=True, side=side) for side in range(2)])
+
+    def checked():
+        return dict(zip(LIMITS, limit_values(game), strict=True))
+
+    assert checked()["bounded_both8"]
+    b["self_depth_m"] = .0201
+    assert checked()["self_02"] and not checked()["bounded8"]
+    b.update(self_depth_m=.01, joint_excess_rad=.12)
+    assert checked()["joint_10"] and not checked()["bounded"]
+    b.update(joint_excess_rad=.03, ground_depth_m=.05)
+    assert checked()["ground_04"] and not checked()["bounded8"]
+    b.update(ground_depth_m=.04)
+    game["fault"] = "end"
+    assert checked()["bounded"] and not checked()["bounded8"]
+    game.update(nets=0, cycles=[], fault="ground")
+    assert not checked()["bounded_both8"]
+    for invalid in [float("nan"), -0.1, float("inf")]:
+        with pytest.raises(ValueError):
+            limit_values(dict(game, motor_audit=[a, dict(b, self_depth_m=invalid)]))
+    for audit in ([], [a], [a, dict(b, hz=100)], [a, {}]):
+        with pytest.raises(ValueError):
+            limit_values(dict(game, motor_audit=audit))
+
+
+def test_nominal_takeoff_separates_flight_from_forward_impulse():
+    import numpy as np
+    import pytest
+    from supermimic.badminton.g1_cycle_pushprior import describe, COLUMNS
+
+    t = np.arange(120) * .005
+    q = np.zeros((len(t), 36))
+    q[:, 0] = 3 * t
+    q[:, 2] = .8
+    v = np.zeros((len(t), 35))
+    v[:, 0] = 3.
+    sole = np.full((len(t), 2), -.002)
+    sole[60:106] = .11
+    force = np.full_like(sole, 280.)
+    force[60:106] = 0.
+    pos, goal = np.zeros(3), np.full(3, .02)
+
+    def measure():
+        return dict(zip(COLUMNS, describe(t, q, v, sole, force, .40, pos, goal), strict=True))
+
+    a = measure()
+    assert a['bilateral'] and a['opportunity']
+    assert a['travel'] == pytest.approx(.90)
+    assert a['face_error'] == pytest.approx(np.sqrt(3) * .02)
+    force[:, 1] = 0.
+    assert not measure()['bilateral'] and not measure()['opportunity']
+    force[:, 1] = force[:, 0]
+    q[:, 0] *= .25
+    assert measure()['bilateral'] and not measure()['opportunity']
+    sole[:] = 0.
+    assert not measure()['air']
+    with pytest.raises(ValueError):
+        describe(t, q, v, sole, force, .72, pos, goal)
+
+
+def test_prior_lookup_rejects_missing_strokes_and_unmatched_step_geometry():
+    import torch
+    from supermimic.badminton.g1_cycle_pushprior import lookup
+
+    table = torch.zeros(3, 3, 4)
+    table[0, 0] = 2.
+    table[0, 1] = 3.
+    table[1, 2] = 4.
+    idx = torch.tensor([0, 0, 1, 0, 0, 2, 3])
+    step = torch.tensor([0, 0, 1, 0, 1, 0, 0])
+    matched = torch.tensor([False, True, True, False, True, True, True])
+    raw = torch.zeros(len(idx), 38)
+    raw[1:, 37] = .52
+    out = lookup(table, raw, idx, step, matched)
+    torch.testing.assert_close(out[:, 0], torch.tensor([2., 3., 4., 0., 0., 0., 0.]))
+
+
+def test_independent_prior_maps_signed_steps_and_rejects_incomplete_study(tmp_path):
+    import json
+    import pytest
+    import torch
+    from supermimic.badminton.g1_cycle_pushprior import COLUMNS, VERSION, index_table
+    from supermimic.badminton.g1_cycle_stride import inputs
+
+    steps = torch.tensor([[1., .3, -.4, .50, 2.3], [-1., .3, -.4, .50, 2.4]])
+    info = dict(version=VERSION, columns=COLUMNS, pairs=2, geometry={"s": [1., .3, -.4, .5]})
+    (tmp_path / "index.json").write_text(json.dumps(info))
+    a, b = [1.] * len(COLUMNS), [1.] + [0.] * (len(COLUMNS) - 1)
+    path = tmp_path / "probes.jsonl"
+    path.write_text(json.dumps(["a", "", [b]]) + "\n")
+    with pytest.raises(ValueError, match="Missing mechanical probes"):
+        index_table(tmp_path, ["a", "b"], steps)
+    with path.open("a") as stream:
+        print(json.dumps(["a", "s", [a, b]]), file=stream)
+    probe = index_table(tmp_path, ["b", "a"], steps)
+    x = torch.zeros(4, 38)
+    x[:, 0] = torch.tensor([1., -1., 1., 1.])
+    x[:3, [29, 30, 37]] = torch.tensor([.3, -.4, .50])
+    ids = torch.tensor([1, 1, 3, 1])
+    table = dict(body=torch.zeros(4, 14), steps=steps)
+    base = inputs(x, ids, table)
+    out = inputs(x, ids, dict(table, pressure=probe))
+    torch.testing.assert_close(out[:, :-len(COLUMNS)], base)
+    torch.testing.assert_close(out[:, -len(COLUMNS)], torch.tensor([1., 0., 0., 1.]))
+    torch.testing.assert_close(out[:, -1], torch.tensor([.5, 0., 0., 0.]))
+    with pytest.raises(ValueError, match="ambiguous"):
+        index_table(tmp_path, ["a"], torch.cat([steps, steps[:1]]))
+
+
+def test_force_overlay_only_shows_measured_bilateral_approach():
+    import numpy as np
+    import pytest
+    from supermimic.badminton.g1_cycle_film import LoadStrip
+
+    t = np.arange(550) * .002
+    sole = np.full((len(t), 2), -.002)
+    sole[230:415] = .15
+    force = np.full_like(sole, 240.)
+    force[230:415] = 0.
+    example = dict(side=0, time=.70, jump={"takeoff_s": .46, "landing_s": .83},
+                   push=dict(bilateral=True, support_s=.24))
+    report = dict(strokes=[example])
+    plan = dict(side=0, step="step1", approach=.05, start=.25)
+    meta = dict(assisted=False, aim=[plan], cycles=[dict(side=0, bilateral_cycle=True, stable=True)])
+    data = dict(t_0=np.r_[t, 1.1], load_0=force, sole_0=np.vstack([sole, sole[0]]))
+    result = LoadStrip(meta, report, data, 1)
+    assert result.side == 0 and result.read(.66).tolist() == [0., 0.]
+    assert result.read(1.12) is None
+    assert result.read(.20).tolist() == [240., 240.]
+    bad = np.copy(force)
+    bad[:, 1] = 0.
+    with pytest.raises(ValueError):
+        LoadStrip(meta, report, dict(data, load_0=bad), 1)
+    with pytest.raises(ValueError):
+        LoadStrip(dict(meta, assisted=True), report, data, 1)
+    with pytest.raises(ValueError):
+        LoadStrip(meta, report, data, 2)
+    plan["step"] = None
+    with pytest.raises(ValueError):
+        LoadStrip(meta, report, data, 1)
+
+
+def test_evidence_package_verifies_all_trials_and_detects_tampering(tmp_path):
+    import json
+    import zipfile
+    import pytest
+    from supermimic.badminton.g1_cycle_bundle import VERSION, batch_summary
+    from supermimic.badminton.g1_cycle_records import export, verify
+
+    root, bundle = tmp_path / "src", tmp_path / "models"
+    root.mkdir()
+    bundle.mkdir()
+    path = root / "trial1.json"
+    data = dict(config={}, rows=[dict(chosen="motion", contact=True, bilateral_cycle=False), dict(chosen=None)])
+    path.write_text(json.dumps(data))
+    cases = dict(trial1=dict(kind="trials", expected=batch_summary(data), config={}))
+    (bundle / "bundle.json").write_text(json.dumps(dict(cases=cases, format=VERSION, files={})))
+    result = tmp_path / "results.zip"
+    export(root, bundle, result)
+    counts = verify(result)
+    assert counts["cases"] == 1 and counts["attempts"] == 2
+    with zipfile.ZipFile(result) as z:
+        assert z.read("cases/trial1.json") == path.read_bytes()
+    with pytest.raises(FileExistsError):
+        export(root, bundle, result)
+    with zipfile.ZipFile(result, "a") as z:
+        z.writestr("extra.bin", b"unexpected")
+    with pytest.raises(ValueError):
+        verify(result)
+    data["rows"].pop()
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="Disagree"):
+        export(root, bundle, tmp_path / "bad.zip")
+    assert not (tmp_path / "bad.zip").exists()

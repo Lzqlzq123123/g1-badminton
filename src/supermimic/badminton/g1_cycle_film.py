@@ -154,6 +154,92 @@ def milestones(im, t, times, side):
                                radius=round(2*s), fill=color)
 
 
+class LoadStrip:
+    """Show the 500 Hz audit until the measured force data ends."""
+
+    def __init__(self, info, report, data, index):
+        from .g1_audit import jump, propulsion
+
+        i = index - 1
+        if (info.get("assisted", True) or not 0 <= i < min(
+                len(report["strokes"]), len(info["cycles"]), len(info["aim"]))):
+            raise ValueError("Expected an unassisted measured run-up")
+        hit, cycle, aim = report["strokes"][i], info["cycles"][i], info["aim"][i]
+        self.side = s = hit["side"]
+        if (s not in (0, 1) or s != cycle["side"] or s != aim["side"]
+                or not aim.get("step") or not cycle.get("bilateral_cycle")
+                or not cycle.get("stable") or not hit.get("push", {}).get("bilateral")):
+            raise ValueError("Expected a complete supported jump with a preparatory step")
+        self.load = data[f"load_{s}"]
+        self.t = data[f"t_{s}"][:len(self.load)]
+        sole = data[f"sole_{s}"][:len(self.load)]
+        if (self.load.shape != (len(self.t), 2) or self.load.shape != sole.shape
+                or not len(self.t) or not np.isfinite(self.load).all() or np.min(self.load) < 0.
+                or not np.allclose(np.diff(self.t), .002, atol=1.e-9, rtol=0.)
+                or not self.t[0] < hit["time"] < self.t[-1]):
+            raise ValueError("Expected measured per-foot support at 500 Hz")
+        flight = jump(self.t, sole, hit["time"])
+        force = propulsion(self.t, self.load, flight)
+        if (not force["bilateral"] or force["support_s"] != hit["push"]["support_s"]
+                or any(not np.isclose(flight[k], hit["jump"][k], atol=1.e-8, rtol=0.)
+                       for k in ("takeoff_s", "landing_s")
+                       if flight[k] is not None)
+                or flight["landing_s"] is None):
+            raise ValueError("Inconsistent support, takeoff or landing")
+        self.times = np.asarray([aim["approach"], aim["start"], flight["takeoff_s"],
+                                 hit["time"], flight["landing_s"]], dtype=float)
+        if not np.isfinite(self.times).all() or np.any(np.diff(self.times) <= 0.):
+            raise ValueError("Invalid run-up clock")
+        self.overlap = round(force["support_s"] * 1000)
+        self.scale = max(500., np.ceil(self.load.max() / 500.) * 500.)
+
+    def read(self, t):
+        if not self.t[0] <= t <= self.t[-1]:
+            return None
+        return self.load[self.t.searchsorted(t + 1.e-9, side="right") - 1]
+
+    def draw(self, im, t):
+        s = im.width / 1920
+        draw = ImageDraw.Draw(im, "RGBA")
+
+        def box(x, y, w, h, color):
+            bounds = tuple(round(v*s) for v in (x, y, x+w, y+h))
+            draw.rounded_rectangle(bounds, radius=max(1, round(min(11, h/2)*s)), fill=color)
+
+        def text(x, y, value, color, size, style="bold", anchor="mm"):
+            draw.text((x*s, y*s), value, font=font(round(size*s), style), fill=color, anchor=anchor)
+
+        box(567, 928, 837, 102, PANEL)
+        here = np.searchsorted(self.times, t + 1.e-8, side="right") - 1
+        for j, name in enumerate(("预备步", "助跑", "起跳", "触球", "着地")):
+            x = 651 + 167*j
+            ink = LIME if j == here else ICE if j < here else SLATE
+            text(x, 954, name, ink, 25)
+            text(x, 1002, f"{self.times[j]:.3f}", ink, 24, "digits")
+            box(x-63, 978, 126, 4, LIME if j == here else ACCENT[self.side] if j < here else (58, 79, 96))
+        live = self.read(t)
+        if live is None:
+            if t > self.times[-1]:
+                box(704, 51, 512, 71, PANEL)
+                text(960, 85, f"起跳前双脚共同承力   {self.overlap} ms", ICE, 28)
+            return
+        box(573, 29, 774, 135, PANEL)
+        text(604, 59, "足底法向力", ICE, 25, anchor="lm")
+        text(1319, 60, "500 Hz   /   近 0.6 秒", SLATE, 21, "regular", "rm")
+        text(922, 59, f"量程  {self.scale:.0f} N", SLATE, 20, "regular", "lm")
+        visible = (self.t > t-.60) & (self.t <= t + 1.e-9)
+        x = (917. + (self.t[visible] - (t-.60)) * 660.) * s
+        for j, (label, color) in enumerate(zip(("左脚", "右脚"), ((88, 232, 211), (255, 183, 98)))):
+            y = 100 + j * 38
+            text(604, y, label, color, 24, anchor="lm")
+            text(790, y, f"{live[j]:.0f}", ICE, 27, "digits", "rm")
+            text(802, y, "N", SLATE, 20, "regular", "lm")
+            box(917, y+11, 396, 2, (68, 90, 109))
+            z = (y + 11. - 30. * self.load[visible, j] / self.scale) * s
+            if len(x) > 1:
+                draw.line(list(zip(x, z)), fill=color, width=max(1, round(2.4*s)))
+
+
 def render(args):
     source = args.source
     audit = source.with_name(source.name + "_audit")
@@ -195,6 +281,12 @@ def render(args):
         side, times, saved = sequence_cues(info, report, recovery)
         segments.append((max(0., times[0] - 0.12), min(end, times[-1] + 0.59),
                          args.rate, f"tracking{side}"))
+    strip = None
+    if getattr(args, "force_sequence", 0):
+        strip = LoadStrip(info, report, data, args.force_sequence)
+        force_part = len(segments)
+        segments.append((max(0., strip.times[0] - .15), min(end, strip.times[-1] + .85),
+                         args.rate, f"tracking{strip.side}"))
     clips = ([args.close] if args.close else []) + getattr(args, "more_close", [])
     for index in clips:
         if not 1 <= index <= len(report["strokes"]):
@@ -244,7 +336,11 @@ def render(args):
                     player = ("蓝方", "红方")[side]
                     detail = f"提前 {saved} ms 接步" if t >= times[5] else "跳杀后衔接下一拍"
                     label = f"{player}  ·  {detail}"
+                if strip is not None and part == force_part:
+                    label = ("蓝方", "红方")[strip.side] + "  ·  蹬地与落地"
                 im = overlay.apply(image, projection, t, b, rate, label)
+                if strip is not None and part == force_part:
+                    strip.draw(im, t)
                 if recovery and part == 1:
                     milestones(im, t, times, side)
                 proc.stdin.write(im.tobytes())
@@ -270,6 +366,8 @@ if __name__ == "__main__":
         "--recovery-sequence", type=int, default=0,
         help="First hit number of a verified jump, early approach and same-side return",
     )
+    p.add_argument("--force-sequence", type=int, default=0,
+                   help="One-based jump after a preparatory step, with measured loads")
     p.add_argument("--rate", type=float, default=0.5)
     p.add_argument("--view", default="auto")
     group = p.add_mutually_exclusive_group()
