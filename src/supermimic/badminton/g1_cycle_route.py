@@ -127,6 +127,18 @@ def arrivals(path, grid, centres, first, reach, *, window=0):
     return ids, best[ids], gap[ids]
 
 
+def playable(centres, finish, direction):
+    """Contact location and nominal final stance for a translated run."""
+    return (
+        (centres[:, 0] * direction > 0.0)
+        & (np.abs(centres[:, 1]) < 3.25)
+        & (np.abs(centres[:, 0]) < 7.2)
+        & (finish[:, 0] * direction > 0.48)
+        & (np.abs(finish[:, 0]) < 7.95)
+        & (np.abs(finish[:, 1]) < 3.65)
+    )
+
+
 def options(p, now, state, valid, free, reach, drag, frame=None, *, scored=False):
     """Compute contact candidates from the observed shuttle alone."""
     if state[2] <= 0.013 or abs(state[3]) < 1.0e-6:
@@ -157,13 +169,7 @@ def options(p, now, state, valid, free, reach, drag, frame=None, *, scored=False
         finish = p.finishes[ii] + displacement
         if frame is not None:
             finish = frame.global_position(np.c_[finish, np.zeros(len(finish))])[:, :2]
-        direction = np.sign(state[3])
-        good &= (
-            (finish[:, 0] * direction > 0.48)
-            & (np.abs(finish[:, 0]) < 7.95)
-            & (np.abs(finish[:, 1]) < 3.65)
-            & (np.abs(centres[:, 0]) < 7.2)
-        )
+        good &= playable(centres, finish, np.sign(state[3]))
     ii, js, centres, first = (a[good] for a in (ii, js, centres, first))
     ix, k, gap = arrivals(path, grid, centres, first, reach, window=getattr(p, "contact_window", 0))
     if not len(ix):

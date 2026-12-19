@@ -883,7 +883,8 @@ def test_waiting_for_a_translated_motion_keeps_the_current_support_target():
     np.testing.assert_allclose(p.nom[:, :2], np.tile(start, (len(p.nom), 1)))
 
 
-def test_portable_course_can_resume_without_original_paths(tmp_path):
+@pytest.mark.parametrize("transferred", [False, True])
+def test_portable_course_can_resume_without_original_paths(tmp_path, transferred):
     import json
     import shutil
 
@@ -895,7 +896,8 @@ def test_portable_course_can_resume_without_original_paths(tmp_path):
     course.mkdir(parents=True)
     support.mkdir()
     output = tmp_path / "bundle"
-    np.savez(support / "init_0001.npz", v=np.ones(1))
+    prefix = "transfer" if transferred else "init"
+    np.savez(support / f"{prefix}_0001.npz", v=np.ones(1))
     (source / "init.pt").write_bytes(b"model")
     (source / "actor.pt").write_bytes(b"reflex")
     config = dict(
@@ -908,6 +910,7 @@ def test_portable_course_can_resume_without_original_paths(tmp_path):
         model=str(source / "init.pt"),
         resume=str(source / "init.pt"),
         support_data=[str(support)],
+        transfer_support=transferred,
         reflex=[str(source / "actor.pt")],
         iterations=7,
     )
@@ -922,7 +925,8 @@ def test_portable_course_can_resume_without_original_paths(tmp_path):
     assert command[command.index("--worlds") + 1] == "4096"
     assert command[command.index("--resume") + 1] == str(output / "init.pt")
     assert command[command.index("--support-data") + 1] == str(output / "supports")
-    (output / "supports" / "init_extra.npz").write_bytes(b"untracked")
+    assert ("--transfer-support" in command) == transferred
+    (output / "supports" / f"{prefix}_extra.npz").write_bytes(b"untracked")
     with pytest.raises(ValueError):
         tools.course_arguments(output, index, "train01")
     (output / "actor.pt").write_bytes(b"changed")
@@ -4946,3 +4950,251 @@ def test_swept_release_checks_subtick_clearance_and_never_changes_a_live_pose():
     with pytest.raises(ValueError):
         swept_arms(x, 0)
 
+
+def test_window_deadlines_keep_each_contact_clock_and_hand():
+    from supermimic.badminton.g1_cycle_window import ReachSet
+
+    # Same point in world coordinates, two preparations. Only the quicker
+    # one can make the 1.01 m ball before tick 6. No accepted contact here.
+    docs = [dict(point=[-2., .1, 1.], home=[-3., .1], finish_home=[-2.99, .1], lead=4)]
+    bank = ReachSet(docs, [([0., .50], 3)])
+    trajectory = np.array([[-2., .5, h] for h in [2., 1.8, 1.6, 1.35, 1.01, .96, .81]])
+    assert bank.margin(trajectory, [-3., 0.], 0., -1., .10) == -2
+    assert bank.margin(trajectory[:, :] + [0., -.5, 0.], [-3., 0.], 0., -1., .10) == 1
+    assert bank.margin(trajectory, [-3., 0.], 0., 1., .10) is None
+    assert bank.margin(trajectory, [-3., -1.], 0., -1., .10) is None
+
+
+def test_window_rotation_and_court_filter():
+    from supermimic.badminton.g1_cycle_window import ReachSet, classify
+
+    doc = dict(point=[2.4, .2, .8], home=[1.4, .2], finish_home=[1.4, .2], lead=1)
+    rotated = ReachSet([doc], [])
+    path = np.array([[2.1, 1.0, .8], [2., 1., .8]])
+    assert rotated.margin(path, [2., 0.], np.pi / 2, 1., .09) == 0
+    assert classify(0) == "filtered"
+    assert classify(-11) == "late_11_30"
+    assert classify(-31) == "late_31_plus"
+    assert classify(-1) == "late_1_10"
+    assert classify(None) == "geometry"
+    assert rotated.margin(path, [2., 0.], 0., 1., .09) is None
+    off = ReachSet([dict(doc, finish_home=[1.4, 4.])], [])
+    assert off.margin(path, [2., 0.], np.pi / 2, 1., .09) is None
+
+
+def test_branch_clock_freezes_only_the_decision_and_keeps_delayed_observations():
+    from supermimic.badminton.g1_cycle_branches import branch_clock
+    from supermimic.badminton.g1_cycle_sensor import Sensor
+
+    sensor = Sensor(delay=3, noise=.004, period=1, loss=.08, refresh=12, scan_gap=3)
+    assert branch_clock(sensor, 7, []) == (7, sensor)
+    tick, same = branch_clock(sensor, 7, [{"decision_s": .14}])
+    assert tick == 14 and same.refresh == same.scan_gap == 0
+    assert sensor.refresh == 12 and sensor.scan_gap == 3
+    a, b = sensor.start(420), same.start(420)
+    for j in range(tick + 1):
+        p = np.array([.03 * j, .01 * j, 2.0 - .001 * j**2])
+        left, right = a.read(j, p), b.read(j, p)
+        if left is None:
+            assert right is None
+        else:
+            np.testing.assert_array_equal(left, right)
+    assert a.n == b.n and a.drag == b.drag
+    with pytest.raises(ValueError):
+        branch_clock(sensor, 7, [{"decision_s": .2}])
+
+
+def test_branch_clock_rejects_unmatched_trajectories_before_labeling():
+    from supermimic.badminton.g1_cycle_branches import same_observation
+
+    row = dict(decision_s=.1, decision_drag=.21, estimated_state=[2, 4, 3, -8, .5, -2], samples=6)
+    assert same_observation(row, dict(row, chosen="independent"))
+    assert not same_observation(row, dict(row, samples=5))
+    assert not same_observation(row, dict(row, decision_s=.11))
+    assert not same_observation(row, dict(row, estimated_state=[2, 4, 3, -8.5, .5, -2]))
+
+
+def test_deferred_handoff_samples_flight_while_prior_motion_finishes(monkeypatch):
+    from supermimic.badminton import g1_cycle_match as game
+
+    p = SimpleNamespace(
+        free=14, latest={"shot": "previous"}, frame=None, steps=[True], measured=None,
+        available=lambda: np.ones(1, bool)
+    )
+    seen = []
+    def decisions(player, now, *args, **kwargs):
+        seen.append((now, player.latest["shot"]))
+        return []
+
+    monkeypatch.setattr(game.route, "options", decisions)
+    monkeypatch.setattr(game.cover, "enabled", lambda *_: False)
+    flight = SimpleNamespace(state=lambda t: np.array([1. - 4 * t, 0., 2., -4., 0., -.5]))
+    engine = game.Exchange([p, SimpleNamespace()], "student", .5, watch=7, handoff_delay=20)
+    for j in range(15):
+        engine.observe(j * 20, flight, 1)
+        if 7 <= j < 14:
+            assert p.measured is None
+    assert seen == [(.07, "previous"), (.14, "previous")]
+    assert engine.log[0]["deferred_ticks"] == 7
+    assert engine.log[0]["decision_s"] == .14
+    assert p.free == 14 and p.measured is not None
+
+
+def test_handoff_delay_is_one_bounded_wait_with_zero_preserving_legacy_timing():
+    from supermimic.badminton.g1_cycle_match import handoff_ticks
+
+    assert handoff_ticks(17, 50, 0, {}) == 0
+    assert handoff_ticks(17, 50, 10, {}) == 10
+    assert handoff_ticks(17, 15, 10, {}) == 0
+    assert handoff_ticks(17, 22, 30, {}) == 5
+    assert handoff_ticks(17, 20, 30, {"deferred_ticks": 4}) == 0
+    with pytest.raises(ValueError):
+        handoff_ticks(0, 20, -2, {})
+
+
+def test_relay_start_in_local_coordinates_preserves_translation_error_and_velocity():
+    from supermimic.badminton.g1_cycle_starts import relative_state
+
+    f = Stance(np.array([2.5, 0.3]), np.array([-.2, .45]), .5)
+    origin = np.array([1.9, -.12])
+    q = np.zeros(36)
+    v = np.arange(35.) * .01
+    q[:3] = f.global_position(np.r_[origin + [.12, -.07], .76])
+    q[3:7] = f.quaternion
+    q[7:] = np.linspace(-.2, .3, 29)
+    v[:3] = f.R @ [.2, -.1, .01]
+    saved = (q.copy(), v.copy())
+    out, speed = relative_state(q, v, f, origin)
+    np.testing.assert_allclose(out[:7], [.12, -.07, .76, 1., 0., 0., 0.], atol=1e-12)
+    np.testing.assert_allclose(speed[:3], [.2, -.1, .01])
+    np.testing.assert_array_equal(out[7:], saved[0][7:])
+    np.testing.assert_array_equal(speed[3:], saved[1][3:])
+    np.testing.assert_array_equal(q, saved[0])
+    np.testing.assert_array_equal(v, saved[1])
+
+
+def test_relay_start_pool_keeps_side_and_split_without_allocation_per_motion(tmp_path):
+    from supermimic.badminton.g1_cycle_starts import TransferStarts
+
+    q = np.zeros((4, 36))
+    q[:, :4] = [.1, -.02, .76, 1.]
+    q[:, 7] = [.12, -.18, .23, -.4]
+    q[3, 2] = .28  # already falling
+    np.savez_compressed(
+        tmp_path / "transfer_0.npz", q=q, v=np.zeros((4, 35)), side=[1, 1, 0, 1], seed=[14, 15, 16, 17],
+    )
+    bank = SimpleNamespace(names=["a_right", "b_right"])
+    starts = TransferStarts([tmp_path], bank, "cpu", 1.0)
+    for train, value in ((False, .12), (True, -.18)):
+        pos, vel = torch.zeros(3, 36), torch.zeros(3, 35)
+        pos[:, 0] = torch.tensor([2., 4., 5.])
+        applied = starts.reset(pos, vel, torch.tensor([0, 1, 1]), torch.Generator(), train)
+        assert applied.all()
+        torch.testing.assert_close(pos[:, 0], torch.tensor([2.1, 4.1, 5.1]))
+        torch.testing.assert_close(pos[:, 7], torch.full((3,), value))
+    with pytest.raises(ValueError):
+        TransferStarts([tmp_path], SimpleNamespace(names=["a_left", "b_right"]), "cpu", .5)
+
+
+def test_relay_sampler_keeps_only_starts_after_a_previous_stroke_and_before_timeout():
+    from supermimic.badminton.g1_cycle_starts import collect_starts
+
+    samples = [(i * .005, np.r_[1.8, .3, .75, 1., np.zeros(32)], np.zeros(35)) for i in range(24)]
+    player = SimpleNamespace(
+        frame=None, nom=np.tile([1.74, .32], (12, 1)), motion_log=SimpleNamespace(samples=samples)
+    )
+    opening = dict(side=0, shot="one_left", start=.0)
+    later = dict(side=0, shot="two_left", approach=.07, start=.11, step="side", decision_s=.05)
+    row = dict(seed=77, duration=.10, decisions=[opening, later])
+    items = collect_starts(row, [player])
+    assert len(items) == 1 and items[0]["tick"] == 7 and items[0]["side"] == 0
+    np.testing.assert_allclose(items[0]["q"][:2], [.06, -.02])
+    row["duration"] = .12
+    assert [z["tick"] for z in collect_starts(row, [player])] == [7, 11]
+
+@pytest.mark.parametrize("seed", range(9))
+def test_twin_feeds_are_legal_opposite_depths_from_the_same_location(seed):
+    from supermimic.badminton.g1_cycle_native import court_feed
+    from supermimic.badminton.g1_rally import Air
+
+    shots = []
+    for kind, limits in (("twin_drop", (.75, 2.2)), ("twin_clear", (5.35, 6.62))):
+        a = court_feed("left", 83482 + seed, kind)
+        b = court_feed("right", 83482 + seed, kind)
+        np.testing.assert_allclose(b, a * [-1, 1, 1, -1, 1, 1], atol=1e-9)
+        flight = Air(0., a[:3], a[3:])
+        t, fault = flight.fault()
+        assert fault == "ground" and flight.net() is not None
+        position = flight.state(t)
+        assert limits[0] <= -position[0] <= limits[1] and abs(position[1]) <= 2.59
+        shots.append((a, position))
+    np.testing.assert_array_equal(shots[0][0][:3], shots[1][0][:3])
+    assert abs(shots[0][1][1] - shots[1][1][1]) < .005
+    assert np.linalg.norm(shots[0][0][3:] - shots[1][0][3:]) > 1.
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_twin_results_use_measured_positions_and_include_misses(side):
+    from supermimic.badminton.g1_cycle_twins import compare
+
+    sign = 1 - 2 * side
+    stances = [{"start": [-3., .1]}, {"start": [3., .4]}]
+
+    def example(seed, dist, velocity, shot):
+        state = [sign, .4, 2., -sign * velocity, 0., 3.]
+        cycle = dict(
+            side=side, shot=shot, planned=True, legal=True, stable=True,
+            bilateral_cycle=velocity > 11., root_at_hit=[sign * (dist - 3.), 1., 1.],
+        )
+        return dict(
+            key="start", seed=seed, stances=stances, opening=state, fault="ground", nets=int(bool(shot)),
+            stable=True, decisions=[dict(shot=shot, state=state, side=side)], cycles=[cycle] if shot else [],
+        )
+
+    short = [example(6, 1.4, 6, "near"), example(9, 1.4, 6, None)]
+    deep = [example(9, -1.1, 21, "far"), example(6, -1.1, 21, "far")]
+    result = compare(short, deep)
+    assert result["pairs"] == 2 and result["counts"]["deep_jump"] == 2
+    assert result["counts"]["with_jump"] == result["counts"]["opposite"] == 1
+    assert result["rows"][0]["deep"]["toward_net_m"] == pytest.approx(-1.1)
+    assert result["rows"][1]["short"]["toward_net_m"] is None
+    deep[1]["cycles"][0]["root_at_hit"][0] = -2. * sign
+    assert compare(short, deep)["counts"]["opposite"] == 0
+    with pytest.raises(ValueError, match="unmatched"):
+        compare(short, deep[:1])
+    with pytest.raises(ValueError, match="unique"):
+        compare(short, deep + [deep[1]])
+    deep[1]["opening"][0] *= 1.01
+    with pytest.raises(ValueError, match="velocity"):
+        compare(short, deep)
+
+
+def test_velocity_contrast_rejects_different_controllers_and_early_motor_changes():
+    from copy import deepcopy
+
+    from supermimic.badminton.g1_cycle_twinfilm import validate
+
+    a = dict(
+        seed=78, stances=[1, 2], handedness=["left", "right"], opening=[1., 0., 2., -4., 0., 5.],
+        config=dict(zone="twin_drop", out="a", noise=.01), aim=[{"decision_s": .03}], assisted=False,
+    )
+    b = deepcopy(a)
+    b["opening"][3] = -16.
+    b["config"].update(zone="twin_clear", out="b")
+    trace = dict(
+        initial_0=np.ones(71), initial_1=np.ones(71), motor_ticks_0=np.arange(0, 100, 20),
+        motor_0=np.zeros((5, 29)), serve=a["opening"],
+    )
+    other = deepcopy(trace)
+    other["serve"] = b["opening"]
+    other["motor_0"][4, 1] = .1
+    assert validate(a, b, trace, other) == pytest.approx(.04)
+    other["motor_0"][1, 1] = .1
+    with pytest.raises(ValueError, match="Early"):
+        validate(a, b, trace, other)
+    other["initial_1"][5] += .01
+    with pytest.raises(ValueError, match="state"):
+        validate(a, b, trace, other)
+    b["config"]["noise"] = .0
+    with pytest.raises(ValueError, match="controllers"):
+        validate(a, b, trace, other)

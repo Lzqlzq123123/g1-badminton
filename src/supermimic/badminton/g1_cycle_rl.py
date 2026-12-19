@@ -191,7 +191,12 @@ class Course(Arena):
         from .g1_cycle_curriculum import RunningField, SupportStarts
 
         if getattr(args, "support_data", None):
-            self.supports = SupportStarts(args.support_data, bank, self.device, args.support_share)
+            sampler = SupportStarts
+            if getattr(args, "transfer_support", False):
+                from .g1_cycle_starts import TransferStarts
+
+                sampler = TransferStarts
+            self.supports = sampler(args.support_data, bank, self.device, args.support_share)
         if getattr(args, "field", None):
             self.field = RunningField(args.field, bank, self.device, args.field_scale, args.field_feedback)
         self.readiness = getattr(args, "readiness", 0.0)
@@ -802,6 +807,8 @@ def save_due(updates, interval, evaluating):
 
 
 def train(args):
+    if getattr(args, "transfer_support", False) and not args.support_data:
+        raise ValueError("Transferred starts require measured support batches")
     cadence = getattr(args, "save_every", 1)
     if cadence < 1 or args.every < 1:
         raise ValueError("Checkpoint and evaluation intervals must be positive")
@@ -1065,6 +1072,10 @@ if __name__ == "__main__":
     p.add_argument("--inverse", type=Path)
     p.add_argument("--blend", type=float, default=1.0)
     p.add_argument("--support-data", type=Path, nargs="+")
+    p.add_argument(
+        "--transfer-support", action="store_true",
+        help="Start from between-stroke tracking errors pooled by hand and split by game",
+    )
     p.add_argument(
         "--recovery-pairs",
         action="store_true",

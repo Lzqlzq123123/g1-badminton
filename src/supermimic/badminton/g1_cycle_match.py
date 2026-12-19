@@ -334,8 +334,20 @@ def choose_request(p, other, choices, play, settle, reaction):
     return chosen, desired, target, audit
 
 
+def handoff_ticks(now, free, delay, entry):
+    """One bounded delay while a previously reserved motion still owns the motors."""
+    if not isinstance(delay, int) or not 0 <= delay <= 300:
+        raise ValueError("Expected 0 to 300 control ticks of handoff delay")
+    if "deferred_ticks" in entry:
+        return 0
+    return min(delay, max(0, free - now))
+
+
 class Exchange:
-    def __init__(self, players, play, reach, watch=0, settle=0.0, sensor=None, seed=0):
+    def __init__(
+        self, players, play, reach, watch=0, settle=0.0, sensor=None, seed=0, *, handoff_delay=0
+    ):
+        self.handoff_delay = handoff_delay
         self.reaction = 0.047
         self.sensor = sensor
         self.seed = seed
@@ -431,6 +443,15 @@ class Exchange:
                             first_samples=self.tracker.n,
                         )
                     p.measured = local
+                    return
+            if self.handoff_delay and count and p.latest is not None:
+                extra = handoff_ticks(k // 20, free, self.handoff_delay, entry)
+                if extra:
+                    # Preserve the running adapter until the handoff. The
+                    # delayed tracker continues to assimilate positions.
+                    entry["deferred_ticks"] = int(extra)
+                    self.trigger = k // 20 + extra
+                    p.measured = None
                     return
             if options:
                 if getattr(getattr(p, "partner", None), "temporal", False):
@@ -535,7 +556,8 @@ class Exchange:
                     aim=goal,
                 )
         if self.current is not None:
-            self.players[self.current].measured = local
+            holding = "deferred_ticks" in self.log[-1] and k // 20 < self.trigger
+            self.players[self.current].measured = None if holding else local
 
 
 def make(args, player_class=None):
@@ -748,6 +770,7 @@ def point(players, opening, homes, seed, args, save=False):
         getattr(args, "settle", 0.0),
         sensing.Sensor.options(args),
         seed,
+        handoff_delay=getattr(args, "handoff_delay", 0),
     )
     coach.reaction = getattr(args, "reaction", 0.047)
     if not 0.0 <= coach.reaction <= 0.24:
@@ -907,6 +930,10 @@ if __name__ == "__main__":
     p.add_argument("--wrist", type=Path, action="append")
     p.add_argument("--wrist-strength", type=float, default=1.0)
     p.add_argument("--watch", type=int, default=0)
+    p.add_argument(
+        "--handoff-delay", type=int, default=0,
+        help="Wait up to this many 10 ms ticks for an existing action before committing the next one",
+    )
     p.add_argument("--live", action="store_true")
     p.add_argument("--field", type=Path)
     p.add_argument("--field-scale", type=float, default=1.0)

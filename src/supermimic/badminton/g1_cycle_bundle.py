@@ -152,6 +152,10 @@ def read_case(root, name):
     return "trials", data["config"], batch_summary(data)
 
 
+def support_pattern(config):
+    return "transfer_*.npz" if config.get("transfer_support") else "init_*.npz"
+
+
 def export(src, dest, cases, append=False, courses=()):
     if not cases and not courses:
         raise ValueError("Specify cases or training courses")
@@ -219,7 +223,7 @@ def export(src, dest, cases, append=False, courses=()):
         folders = []
         for folder in cfg.get("support_data") or []:
             base = file_in(src, folder)
-            files = sorted(base.glob("init_*.npz"))
+            files = sorted(base.glob(support_pattern(cfg)))
             if not files:
                 raise ValueError("Missing training start states")
             for path in files:
@@ -286,9 +290,9 @@ def course_arguments(root, manifest, name, iterations=None):
     supports = []
     for folder in cfg.get("support_data") or []:
         d = file_in(root, folder)
-        actual = {str(p.relative_to(root)) for p in d.glob("init_*.npz")}
+        actual = {str(p.relative_to(root)) for p in d.glob(support_pattern(cfg))}
         wanted = {
-            p for p in manifest["files"] if Path(p).parent == Path(folder) and Path(p).match("init_*.npz")
+            p for p in manifest["files"] if Path(p).parent == Path(folder) and Path(p).match(support_pattern(cfg))
         }
         if not wanted or wanted != actual:
             raise ValueError("Unexpected stance samples")

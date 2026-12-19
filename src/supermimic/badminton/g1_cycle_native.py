@@ -193,7 +193,43 @@ def launched(task, seed, level, delay):
 ZONES = {"front": (0.25, 2.25), "middle": (2.25, 4.50), "deep": (4.50, 6.69)}
 
 
-SERVES = (*ZONES, "loft")
+TWINS = ("twin_drop", "twin_clear")
+SERVES = (*ZONES, "loft", *TWINS)
+
+
+def twin_feed(hand, seed, zone):
+    """Matched launches at two depths, independent of players or skills.
+
+    A pair shares its origin and target lateral coordinate. Only the free
+    flight initial velocity changes. Neither the caller's requested depth
+    nor the ground target is made available to the deployed controller.
+    """
+    if hand not in ("left", "right") or zone not in TWINS:
+        raise ValueError("Invalid hand or paired flight")
+    rng = np.random.default_rng(526911 + seed)
+    sign = 1.0 if hand == "left" else -1.0
+    origin = np.array([sign * rng.uniform(0.78, 2.8), rng.uniform(-2.18, 2.18), rng.uniform(1.85, 2.48)])
+    y = rng.uniform(-2.45, 2.45)
+    short = rng.uniform(0.76, 2.19)
+    deep = rng.uniform(5.36, 6.61)
+    drop = zone == "twin_drop"
+    target = np.array([-sign * (short if drop else deep), y, .013])
+    for i in range(32):
+        if drop:
+            span = rng.uniform(1.12, 1.60) if i < 16 else rng.uniform(1.60, 1.84)
+        else:
+            span = rng.uniform(2.05, 2.46)
+        try:
+            speed = shoot(target - origin, span, steps=44)
+        except ValueError:
+            continue
+        if np.linalg.norm(speed) > 85.0:
+            continue
+        air = Air(0.0, origin, speed)
+        t, fault = air.fault()
+        if fault == "ground" and air.net() is not None and np.linalg.norm(air.state(t)[:3] - target) < .002:
+            return np.r_[origin, speed]
+    raise ArithmeticError(f"Cannot serve the requested pair at seed {seed}")
 
 
 def high_clear(hand, seed):
@@ -242,6 +278,8 @@ def court_feed(hand, seed, zone):
     point fixed on retries, even for difficult cross-court feeds. Only the
     physical initial state is returned to the simulator.
     """
+    if zone in TWINS:
+        return twin_feed(hand, seed, zone)
     if zone == "loft":
         return high_clear(hand, seed)
     if hand not in ("left", "right") or zone not in ZONES:

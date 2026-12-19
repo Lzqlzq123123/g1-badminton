@@ -13,6 +13,7 @@ import gzip
 import json
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 
@@ -93,6 +94,30 @@ class Branches:
         return result
 
 
+def branch_clock(sensor, watch, rows):
+    """All alternatives commit on the same control tick as branch zero.
+
+    The reference observes and revisits the actual forecast. On subsequent
+    rollouts, replay only its decision time. Filtering runs from the start,
+    and the new action independently drives the floating-base simulator.
+    """
+    if not rows or not getattr(sensor, "refresh", 0):
+        return watch, sensor
+    elapsed = rows[0]["decision_s"] * 100.0
+    tick = int(round(elapsed))
+    if abs(elapsed - tick) > 1e-7 or not watch <= tick <= watch + sensor.refresh:
+        raise ValueError("Invalid reference decision time")
+    return tick, replace(sensor, refresh=0, scan_gap=0)
+
+
+def same_observation(base, other):
+    keys = (
+        "initial_ball", "start_xy", "start_yaw", "initial_velocity", "motor_amplitude",
+        "physical_drag", "response_lag", "decision_s", "decision_drag", "estimated_state", "samples",
+    )
+    return all(base.get(key) == other.get(key) for key in keys)
+
+
 def compare(job):
     side, zone, seed = job
     p = _players[side]
@@ -102,6 +127,7 @@ def compare(job):
     rows = []
     for rank in range(_cfg.branches):
         routes.at = rank
+        watch, sensor = branch_clock(_sensor, _cfg.watch, rows)
         trial_result = trial(
             p,
             "get71_" + p.hand,
@@ -110,15 +136,17 @@ def compare(job):
             adapter=p.adapter,
             opening=opening,
             reach=_cfg.reach,
-            watch=_cfg.watch,
-            sensor=_sensor,
-            starting_noise=0.012,
+            watch=watch,
+            sensor=sensor,
+            **_noise,
             extent=_cfg.extent,
             angle=_cfg.yaw,
             motor_noise=_cfg.motor_noise,
             base_depth=_cfg.base_depth,
             base_y=_cfg.base_y,
         )
+        if rows and (not trial_result.get("chosen") or not same_observation(rows[0], trial_result)):
+            raise RuntimeError(f"Unpaired candidate in {seed}, branch {rank}")
         if not trial_result.get("chosen"):
             break
         rows.append(dict(trial_result, zone=zone, rank=rank, decision_x=routes.x.tolist()))
@@ -128,9 +156,7 @@ def compare(job):
 
 
 def main(args):
-    global _players, _meta, _cfg, _sensor, _guides
-    if getattr(args, "refresh", 0):
-        raise ValueError("Paired branches require a shared decision clock. Use --refresh 0.")
+    global _players, _meta, _cfg, _sensor, _guides, _noise
     if min(args.trials, args.workers, args.branches, args.chunk) < 1 or not 0.0 < args.reach < 1.0:
         raise ValueError("Invalid sampling bounds")
     if not 0 <= args.attack_budget < args.branches:
@@ -148,6 +174,14 @@ def main(args):
         relative_starts=True,
     )
     _cfg = args
+    _noise = dict(starting_noise=0.012)
+    if getattr(args, "match_noise", False):
+        _noise.update(
+            starting_noise=cfg["start_noise"],
+            initial_speed=cfg["initial_speed"],
+            joint_noise=cfg["joint_noise"],
+            drag_jitter=cfg["drag_jitter"],
+        )
     _sensor = Sensor.options(args)
     _players, _ = make(settings(cfg), player_class=Motor)
     _guides = [p.router for p in _players]
@@ -160,6 +194,8 @@ def main(args):
             default=str,
         )
     )
+    if not getattr(args, "match_noise", False):
+        record["collection"].pop("match_noise", None)
     args.out.mkdir(exist_ok=args.resume, parents=True)
     file = args.out / "config.json"
     if args.resume and json.loads(file.read_text()) != record:
@@ -227,6 +263,10 @@ if __name__ == "__main__":
     p.add_argument("--extent", type=float, default=0.2)
     p.add_argument("--yaw", type=float, default=3.0)
     p.add_argument("--motor-noise", type=float, default=0.4)
+    p.add_argument(
+        "--match-noise", action="store_true",
+        help="Use the evaluation preset's initial pose, velocity and drag distributions",
+    )
     add_start_options(p)
     add_options(p)
     main(p.parse_args())

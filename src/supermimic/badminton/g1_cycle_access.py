@@ -17,7 +17,7 @@ import numpy as np
 
 from .g1_cycle import Cycle
 from .g1_cycle_frame import Stance
-from .g1_cycle_route import load_steps
+from .g1_cycle_route import load_steps, playable
 from .g1_cycle_sensor import Sensor
 from .g1_rally import Air
 
@@ -41,7 +41,7 @@ def observation(row, sensor, watch):
 
 
 def cloud(docs, steps):
-    centres = np.array([x["point"] for x in docs])
+    centres = np.array([x["point"] for x in docs], dtype=float)
     homes = np.array([x["home"] for x in docs])
     ends = np.array([x["finish_home"] for x in docs]) - homes
     centres[:, :2] -= homes
@@ -99,8 +99,7 @@ def analyze(data):
         frame = Stance(np.zeros(2), row["start_xy"], row["start_yaw"])
         centres = frame.global_position(points)
         rest = frame.global_position(np.c_[end, np.zeros(len(end))])
-        ok = (centres[:, 0] * state[3] > 0.0) & (abs(centres[:, 1]) < 3.25) & (abs(centres[:, 0]) < 7.2)
-        ok &= (rest[:, 0] * np.sign(state[3]) > 0.48) & (abs(rest[:, 0]) < 7.95) & (abs(rest[:, 1]) < 3.65)
+        ok = playable(centres, rest, np.sign(state[3]))
         count[classify(path, centres[ok], lead[ok], cfg.reach)] += 1
     return report
 
