@@ -214,6 +214,7 @@ def recovery(players,start,seconds,commands=None,*,feedback=None):
         floor=m.geom('floor').id
         soles=set(p.mot.foot_capsules.ravel().tolist())
         deepest=dict(geom=None,depth_m=0.)
+        meter=getattr(p,'contact_audit',None)
         q[0,side]=d.qpos
         for j in range(n):
             if commands is not None:
@@ -224,10 +225,10 @@ def recovery(players,start,seconds,commands=None,*,feedback=None):
                 p.control(start+j)
             u[j,side]=d.ctrl[p.mot.a]
             mujoco.mj_step(m,d)
-            if any(w.number for w in d.warning):
+            if d.warning.number.any():
                 raise ArithmeticError('Unstable recovery')
             q[j+1,side]=d.qpos
-            name,depth=nonfoot_floor(m,d,floor,soles)
+            name,depth=(nonfoot_floor(m,d,floor,soles) if meter is None else meter.floor_contact(d))
             if depth>deepest['depth_m']:
                 deepest=dict(geom=name,depth_m=depth,after_s=j*dt)
         state=q[:,side]
@@ -240,7 +241,7 @@ def recovery(players,start,seconds,commands=None,*,feedback=None):
     return dict(after_q=q,after_u=u),metrics
 
 
-def simulate(players,serve,stop=None,aimer=None,save_inputs=False,tail=0.,cancel=None):
+def simulate(players,serve,stop=None,aimer=None,save_inputs=False,tail=0.,cancel=None,*,samples=None):
     step=players[0].dt
     end=min(p.index[-1] for p in players)+round(tail/step)
     if stop is not None:
@@ -269,7 +270,7 @@ def simulate(players,serve,stop=None,aimer=None,save_inputs=False,tail=0.,cancel
         if t>=cutoff-1.e-12:
             t=cutoff
             reason=fault
-        b=air.state(t)
+        b=(samples.at(air,k,t) if samples is not None and isinstance(air,Air) else air.state(t))
         if cross is not None and cross<=t and cross<cutoff-1.e-8:
             nets.append(dict(time=cross,point=air.state(cross)[:3]))
             cross=None
@@ -313,7 +314,7 @@ def simulate(players,serve,stop=None,aimer=None,save_inputs=False,tail=0.,cancel
             break
         for p in players:
             mujoco.mj_step(p.m,p.d)
-            if any(w.number for w in p.d.warning):
+            if p.d.warning.number.any():
                 raise RuntimeError(f'MuJoCo warning at {t:.5f} s')
     t,q,ball,arc=map(np.stack,zip(*frames))
     x=np.stack([render_pose(q[:,i]) for i in range(2)],1)

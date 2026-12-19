@@ -17,18 +17,18 @@ from .fine_intent import is_smash
 
 from .g1_aim import Arm,Aim,Balance
 from .g1_rally import Player,recovery,simulate
-from .video_flight import shoot
+from .video_flight import DRAG,shoot
 from .video_pair import Air
 
 
-def contact_grid(now,state,centres,leads,free,reach=.28,available=None):
+def contact_grid(now,state,centres,leads,free,reach=.28,available=None,*,drag=DRAG):
     """Rank candidate forehand intercepts on a 100 Hz actuation clock."""
     state=np.asarray(state)
     if state.shape!=(6,) or not np.isfinite(state).all() or len(centres)!=len(leads):
         raise ValueError('A measured six-vector and a lead per reachable centre are required')
     if state[2]<=.013 or abs(state[3])<1.e-6:
         return []
-    forecast=Air(now,state[:3],state[3:])
+    forecast=Air(now,state[:3],state[3:],drag=drag)
     stop,_=forecast.fault()
     earliest=np.maximum(int(np.ceil(now*100.-1.e-8)),np.broadcast_to(free,(len(leads),)))
     grid=np.arange(int(earliest.min()),int(np.ceil(stop*100.-1.e-8)))

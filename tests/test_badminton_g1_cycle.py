@@ -1,0 +1,4948 @@
+"""Invariants of the independent full-cycle student and its benchmarks."""
+
+from types import SimpleNamespace
+
+import mujoco
+import numpy as np
+import pytest
+import torch
+
+from supermimic.badminton.g1_cycle import decode, features, labels
+from supermimic.badminton.g1_cycle_frame import Stance
+from supermimic.badminton.g1_cycle_land import SIGMA, Skill, phases
+from supermimic.badminton.g1_cycle_native import result, summary
+from supermimic.badminton.g1_cycle_reach import residual
+from supermimic.badminton.g1_cycle_reflex import Reflex, descriptor
+from supermimic.badminton.g1_cycle_steer import choose
+from supermimic.badminton.g1_cycle_transfer import configuration, operators
+from supermimic.badminton.mimic_motor import build
+
+
+def goal():
+    return dict(
+        hand="left", home=[-2.0, 0.25], finish_home=[-3.5, -0.5], point=[-4.8, -1.3, 2.5], lead=7, follow=8
+    )
+
+
+def test_policy_features_have_no_teacher_or_absolute_origin():
+    a = goal()
+    b = {**a, "filename": "missing", "reference": np.nan, "after_hit": [1.0, 2.0, 3.0]}
+    for k in ("home", "finish_home", "point"):
+        z = np.array(a[k])
+        z[:2] += [2.0, 1.0]
+        b[k] = z
+    grid = np.arange(16)
+    actual = features(a, grid)
+    assert actual.shape == (16, 50)
+    np.testing.assert_allclose(actual, features(b, grid))
+    assert not np.allclose(actual, features(dict(a, hand="right"), grid))
+
+
+def test_feedback_and_targets_survive_codec():
+    rng = np.random.default_rng(717)
+    plan = dict(
+        q=rng.normal(size=(16, 36)),
+        v=rng.normal(size=(16, 35)),
+        ctrl=rng.normal(size=(15, 29)),
+        K=rng.normal(size=(15, 29, 70)),
+        rest_gain=rng.normal(size=(29, 70)),
+        standing=rng.normal(size=29),
+        steps=np.full(15, 20),
+        t=np.arange(16) * 0.01,
+    )
+    plan["q"][:, 3:7] /= np.linalg.norm(plan["q"][:, 3:7], axis=1, keepdims=True)
+    decoded = decode(labels(plan, goal()), goal())
+    for name in plan:
+        np.testing.assert_allclose(decoded[name], plan[name], atol=1.0e-12)
+    bad = labels(plan, goal())
+    bad[1, 3:7] = 0.0
+    with pytest.raises(ArithmeticError):
+        decode(bad, goal())
+
+
+@pytest.mark.parametrize("hand", ["left", "right"])
+def test_sensor_reads_do_not_move_physical_robot(hand):
+    m, d, _ = build(hand)
+    d.qpos[:3] = [-3.0, 1.0, 0.71]
+    d.qpos[3:7] = [0.5, 0.5, -0.5, 0.5]
+    d.qvel[:] = np.linspace(-0.32, 0.32, 35)
+    p = SimpleNamespace(m=m, d=d)
+    q, v = d.qpos.copy(), d.qvel.copy()
+    s = Stance([-3.0, 1.0], [0.3, -0.72], -0.18)
+    plant = s.start(p)
+    np.testing.assert_allclose(plant.d.qpos[:3], [-2.7, 0.28, 0.71])
+    assert plant.d is not p.d
+    mujoco.mj_step(m, plant.d)
+    last = plant.d.qpos.copy()
+    s.read(p, plant)
+    np.testing.assert_array_equal(last, plant.d.qpos)
+    np.testing.assert_allclose(s.global_position(d.qpos[:3]), last[:3])
+    assert not np.array_equal(d.qpos, q)
+    np.testing.assert_allclose(d.qvel[3:], plant.d.qvel[3:])
+    np.testing.assert_allclose(
+        s.local_flight(np.r_[s.global_position(q[:3]), s.R @ v[:3]]), np.r_[q[:3], v[:3]], atol=1.0e-14
+    )
+
+
+def test_mirror_initialization_commutes_with_free_joint_dynamics_coordinates():
+    m, d, _ = build("left")
+    j, v, x = operators()
+    np.testing.assert_array_equal(x @ x, np.eye(70))
+    np.testing.assert_array_equal(j @ j, np.eye(29))
+    velocity = np.random.default_rng(37).normal(size=35)
+    q = d.qpos.copy()
+    q[3:7] = [0.5, -0.5, 0.5, 0.5]
+    q1 = configuration(q, j)
+    np.testing.assert_allclose(configuration(q1, j), q)
+    mujoco.mj_integratePos(m, q, velocity, 0.05)
+    mujoco.mj_integratePos(m, q1, v @ velocity, 0.05)
+    np.testing.assert_allclose(q1, configuration(q, j), atol=1.0e-13)
+
+
+def test_shuttle_response_consistent_with_normal_restitution():
+    flight = np.array([3.0, 1.0, 2.0, 11.0, 2.0, -4.0])
+    desired = np.array([-37.0, 5.0, -1.0])
+    end = np.array([2.0, 1.0, 1.0, 1.0, 0.0, 0.0, -21.0, 12.0])
+    target = residual(end, flight, desired) + end[:7]
+    n = target[3:6]
+    after = flight[3:] + n * (target[6] - flight[3:] @ n) * 1.72 / (1.0 + 0.005 * end[7])
+    np.testing.assert_allclose(after, desired, atol=1.0e-11)
+    np.testing.assert_allclose(target[:3], flight[:3])
+
+
+def test_finite_actor_and_bounded_stride():
+    u = choose(np.eye(2), np.array([0.12, 0.05]), np.array([0.61, -0.30]))
+    assert np.linalg.norm(u / [0.12, 0.05]) == pytest.approx(1.0)
+    with pytest.raises(ValueError):
+        choose(np.eye(2), np.array([0.1, 0.0]), np.ones(2))
+    x = descriptor(torch.zeros(64, 70), torch.randn(64, 6), torch.randn(64, 3))
+    m = Reflex(x.shape[1], 48, 0.82)
+    m.initialize(x, torch.randn(64, 14))
+    out = m(x)
+    assert out.shape == (64, 14) and torch.isfinite(out).all()
+    assert out.abs().max() <= 0.82
+
+
+def test_poststrike_zero_change_recovers_exact_baseline():
+    w = phases(np.arange(-50, 100))
+    np.testing.assert_allclose(w.sum(1), 1.0)
+    assert w.min() >= 0.0
+    rng = np.random.default_rng(13)
+    k = rng.normal(size=(170, 29, 70))
+    bank = rng.normal(size=(2, 150, 29, 70))
+    s = Skill("left", None, 4, 150, None, None, k, bank, w, None)
+    np.testing.assert_array_equal(s.law(np.zeros((3, len(SIGMA)))), k)
+    x = s.law(rng.normal(size=(3, len(SIGMA))))
+    np.testing.assert_array_equal(x[-20:], k[-20:])
+    assert not np.array_equal(x[:70], k[:70])
+
+
+def simulated(both=True, high=True, land=True, legal=True, active=True, return_to_stance=True):
+    t = np.arange(401) * 0.005
+    q = np.zeros((len(t), 36))
+    q[:, 3] = 1.0
+    q[:, 2] = 0.72
+    q[:, 0] = np.minimum(t * 2.25, 1.1) * active
+    v = np.zeros((len(t), 35))
+    v[t < 0.48, 0] = 2.25 * active
+    if not return_to_stance:
+        v[-5:, 0] = 0.55
+    sole = np.zeros((len(t), 2))
+    load = np.full_like(sole, 145.0)
+    air = (t >= 0.6) & ((t < 1.15) if land else True)
+    sole[air] = 0.28 if high else 0.02
+    load[air] = 0.0
+    if not both:
+        load[t < 0.6, 1] = 0.0
+    contact = dict(
+        time=0.88,
+        point=np.array([-4.0, 0.0, 2.0]),
+        outgoing=np.array([40.0, 0.0, -4.0]),
+        normal=np.array([1.0, 0.0, 0.0]),
+        offset=0.2,
+        incoming=np.array([-4.0, 0.0, -5.0]),
+    )
+    return result(
+        dict(scheduled=0.88),
+        t,
+        q,
+        v,
+        sole,
+        load,
+        contact,
+        True,
+        np.array([4.0, 0.0 if legal else 3.0, 0.013]),
+        q[-1, :2],
+        0.0,
+        contact["outgoing"],
+    )
+
+
+def test_strict_cycle_cannot_be_earned_with_a_single_foot_or_only_an_arm():
+    assert simulated()["bilateral_cycle"]
+    one = simulated(both=False)
+    assert one["complete_jump"] and not one["bilateral_cycle"]
+    for k in ["high", "land", "legal", "active", "return_to_stance"]:
+        assert not simulated(**{k: False})["complete_jump"]
+    batch = summary([simulated(), one, dict(chosen=None), dict(chosen=None)])
+    assert batch["bilateral_cycle"] == 0.25
+    assert batch["complete_jump"] == 0.5
+
+
+def test_air_observer_can_update_from_past_and_present_samples_alone():
+    from supermimic.badminton.g1_cycle_reach import FlightObserver
+    from supermimic.badminton.video_pair import DRAG, Air
+
+    # Ground-truth drag is supplied only to the simulator.
+    simulator = Air(0.0, np.array([3.0, 0.1, 1.0]), np.array([-18.0, 0.5, 17.0]), drag=1.034 * DRAG)
+    sensor = FlightObserver()
+    for i in range(70):
+        sensor.update(i, simulator.state(0.01 * i))
+    measured = simulator.state(0.69)
+    estimate = sensor.forecast(measured, 20)
+    assert sensor.drag / DRAG == pytest.approx(1.034, abs=0.001)
+    np.testing.assert_allclose(estimate, simulator.state(0.89), atol=0.00025)
+
+
+def test_capture_window_is_centered_on_predicted_tick():
+    from supermimic.badminton.g1_cycle_surface import flight_at
+    from supermimic.badminton.video_pair import Air
+
+    sim = Air(0.0, np.array([-3.0, 0.0, 1.1]), np.array([35.0, 2.0, 11.0]))
+    time = torch.arange(-19, 21, dtype=torch.float64) * 0.0005
+    center = torch.as_tensor(sim.state(0.65))
+    point, velocity = flight_at(center, time[:, None])
+    estimate = torch.cat([point, velocity], dim=1)
+    np.testing.assert_array_equal(estimate[19].numpy(), center.numpy())
+    np.testing.assert_allclose(estimate.numpy(), sim.state(time.numpy() + 0.65), atol=0.0002)
+
+
+def test_spatial_regression_has_zero_offset_and_never_writes_the_body(tmp_path):
+    from supermimic.badminton.g1_cycle_field import Field, fit, polynomial
+
+    rng = np.random.default_rng(952)
+    x = rng.uniform(-1.0, 1.0, (32, 2))
+    basis = polynomial(x)
+    y = rng.normal(0.0, 0.002, (5, 308))
+    np.testing.assert_allclose(fit(basis, basis @ y, 1.0e-14), y, atol=1.0e-12)
+    np.savez(tmp_path / "s.npz", task_size=0.2, task_weights=y)
+    field = Field(tmp_path / "s.npz")
+    live = np.arange(36, dtype=float)
+    p = SimpleNamespace(
+        names=["task"],
+        d=SimpleNamespace(qpos=live.copy()),
+        book=[dict(ctrl=np.zeros((3, 29)))],
+        nom=np.zeros((9, 36)),
+        speed=np.zeros((9, 35)),
+        u=np.zeros((9, 29)),
+    )
+    p.nom[:, 3] = 1.0
+    before = p.nom.copy()
+    np.testing.assert_array_equal(field.apply(p, 0, 2, np.zeros(2)), np.zeros(8))
+    np.testing.assert_array_equal(p.nom, before)
+    change = field.apply(p, 0, 2, np.array([0.6, 0.0]))
+    np.testing.assert_allclose(change, (y[0] + y[2])[-8:])
+    np.testing.assert_allclose(np.linalg.norm(p.nom[:, 3:7], axis=1), 1.0)
+    np.testing.assert_array_equal(p.d.qpos, live)
+    assert not p.u[:2].any() and not p.u[5:].any() and p.u[2:5].any()
+
+
+def test_jump_handoff_preserves_prefix_timing_and_does_not_modify_the_source():
+    from supermimic.badminton.g1_cycle_handoff import desired
+
+    def branch(n, s):
+        q = np.zeros((n + 1, 36))
+        q[:, 0] = s
+        q[:, 3] = s
+        return dict(
+            q=q,
+            v=np.full((n + 1, 35), s),
+            ctrl=np.full((n, 29), s),
+            hits=np.zeros((n + 1, 8)),
+            steps=np.full(n, 20),
+        )
+
+    a, b = branch(16, 1.0), branch(13, -1.0)
+    blend = desired(a, 10, b, 7, -6, -2, 1.0)
+    np.testing.assert_array_equal(a["q"][:, 0], 1.0)
+    np.testing.assert_array_equal(b["q"][:, 0], -1.0)
+    np.testing.assert_array_equal(blend["ctrl"][:5], 1.0)
+    np.testing.assert_array_equal(blend["ctrl"][8:], -1.0)
+    np.testing.assert_array_equal(blend["q"][:, 3], 1.0)
+    with pytest.raises(ValueError):
+        desired(a, 10, b, 8, -6, -2, 1.0)
+
+
+def test_wrist_prediction_is_zero_at_zero_error_and_points_do_not_leak():
+    from supermimic.badminton.g1_cycle_wrist import Wrist, split
+
+    model = Wrist(112, 32, 0.22)
+    x = torch.randn(128, 112)
+    y = torch.randn(128, 14) * 0.18
+    model.initialize(x, y)
+    assert model(x).abs().max() <= 0.22
+    x[:, :7] = 0.0
+    torch.testing.assert_close(model(x), torch.zeros(128, 14))
+    s = torch.arange(20000000, 20000100)
+    np.testing.assert_array_equal(split(s.repeat(2)), split(s).repeat(2))
+    assert 0 < split(s).sum() < len(s)
+
+
+def test_random_court_frames_do_not_rewrite_physical_states_after_start():
+    from supermimic.badminton.g1_cycle_match import WorldPlayer
+
+    m, d, mot = build("left")
+    initial = d.qpos.copy()
+    initial[:3] = [-3.0, 0.5, 0.78]
+    initial[3:7] = [1.0, 0.0, 0.0, 0.0]
+
+    def begin():
+        d.qpos[:] = initial
+
+    def control(k):
+        # Only the control outputs are allowed back into the physical body.
+        d.qpos[0] += 50.0
+        d.ctrl[:] = 0.4
+
+    student = SimpleNamespace(
+        m=m,
+        d=d,
+        dt=m.opt.timestep,
+        hand="left",
+        mot=mot,
+        site=0,
+        grip=0,
+        starts=np.array([[-3.0, 0.5]]),
+        points=np.array([[-4.0, -0.2, 1.2]]),
+        index=np.arange(5) * 20,
+        motion_log=SimpleNamespace(observe=lambda p, k: None),
+        begin=begin,
+        control=control,
+    )
+    f = Stance([-3.0, 0.5], np.array([0.1, -0.25]), 0.28)
+    agent = WorldPlayer(student, f)
+    agent.begin()
+    np.testing.assert_allclose(agent.d.qpos[:2], [-2.9, 0.25])
+    q = agent.d.qpos.copy()
+    v = agent.d.qvel.copy()
+    agent.control(0)
+    np.testing.assert_array_equal(agent.d.qpos, q)
+    np.testing.assert_array_equal(agent.d.qvel, v)
+    np.testing.assert_allclose(agent.d.ctrl, 0.4)
+    assert d.qpos[0] > 40.0
+
+
+def test_handling_an_early_fall_cannot_earn_a_stable_jump():
+    from supermimic.badminton.g1_cycle_grade import grade
+
+    t = np.arange(150) * 0.005
+    q = np.zeros((len(t), 36))
+    q[:, 2] = 0.72
+    q[:, 3] = 1.0
+    q[-5:, 2] = 0.25
+    v = np.zeros((len(t), 35))
+    zeros = np.zeros((len(t), 2))
+    log = SimpleNamespace(arrays=lambda: (t, q, v, zeros, zeros, np.zeros(len(t))))
+    p = SimpleNamespace(motion_log=log, names=["a"], docs=[dict(finish_home=[0.0, 0.0])])
+    shot = dict(time=0.45, point=[-1.0, 0.0, 2.0], outgoing=np.array([33.0, 0.0, -3.0]), side=0)
+    aim = dict(shot="a", start=0.01, side=0, free=1.0, requested=shot["outgoing"])
+    entry = dict(hits=[shot], aim=[aim], nets=[{}], fault="fall")
+    trace = dict(ball=np.zeros((1, 6)))
+    r = grade([p, p], entry, trace)[0]
+    assert not (r["stable"] or r["legal"] or r["bilateral_cycle"])
+
+
+@pytest.mark.parametrize("hand,arm", [("left", 22), ("right", 15)])
+def test_free_arm_guard_only_changes_four_unoccupied_motors(tmp_path, hand, arm):
+    from supermimic.badminton.g1_cycle_guard import Guard, action
+
+    amps = np.full(8, 0.2)
+    pulse = action(hand, np.ones(29), amps)
+    assert pulse.shape == (12, 29)
+    np.testing.assert_array_equal(np.flatnonzero((pulse != 0.0).any(0)), np.arange(arm, arm + 4))
+    np.testing.assert_allclose(action(hand, np.ones(29), np.zeros(8)), 0.0)
+    with pytest.raises(ValueError):
+        action(hand, np.ones(29), np.full(8, 1.0))
+    path = tmp_path / "sh.npz"
+    np.savez(path, lead=5, shot=amps)
+    u = np.zeros((60, 29))
+    p = SimpleNamespace(
+        names=["shot"],
+        hand=hand,
+        limit=np.ones(29),
+        kp=np.ones(29),
+        u=u,
+        docs=[dict(lead=20)],
+        book=[dict(ctrl=u)],
+    )
+    Guard(path).apply(p, 0, 20)
+    np.testing.assert_array_equal(u[15:27], pulse)
+    np.testing.assert_array_equal(np.delete(u, np.s_[15:27], axis=0), 0.0)
+
+
+def test_pairs_require_equal_pose_and_handle_abstentions():
+    from supermimic.badminton.g1_cycle_native import paired
+
+    a = dict(
+        key="a",
+        seed=8,
+        level=1.0,
+        initial_ball=[2.0, 0.0, 2.0, 3.0, 4.0, 5.0],
+        initial_xy=[-3.0, 0.0],
+        lateral_m=-0.15,
+        chosen="a",
+        return_stable=True,
+        bilateral_cycle=True,
+        point=[-4.0, 0.3],
+        takeoff_xy=[-4.0, 0.25],
+        root_scheduled=[-4.0, 0.28],
+    )
+    b = dict(a, lateral_m=0.15, point=[-4.0, 0.6], takeoff_xy=[-4.0, 0.5])
+    s = paired([a, b, a, dict(b, chosen=None)])["a"]
+    assert s["total"] == 2 and s["skipped"] == 1 and s["both_strict"] == 1
+    assert s["root_at_takeoff"]["median_m"] == pytest.approx(0.25)
+    with pytest.raises(ValueError, match="position"):
+        paired([a, dict(b, initial_xy=[-2.0, 0.0])])
+
+
+@pytest.mark.parametrize("zone", ["deep", "middle", "front"])
+def test_blind_server_has_no_input_for_receiver_plan_or_state(zone):
+    from supermimic.badminton.g1_cycle_native import ZONES, court_feed
+    from supermimic.badminton.video_pair import Air
+
+    v = court_feed("left", 2287, zone)
+    other = court_feed("right", 2287, zone)
+    np.testing.assert_allclose(other, v * [-1, 1, 1, -1, 1, 1], atol=1.0e-6)
+    shuttle = Air(0.0, v[:3], v[3:])
+    end, why = shuttle.fault()
+    assert why == "ground" and shuttle.net() < end
+    x, y, z = shuttle.state(end)[:3]
+    a, b = ZONES[zone]
+    assert a <= -x <= b and abs(y) <= 2.59 and z == pytest.approx(0.013)
+
+
+def test_routed_experts_are_disjoint_and_use_only_measured_goals():
+    from supermimic.badminton.g1_cycle_library import Experts
+
+    doc = goal()
+    other = dict(doc, point=[-4.9, 0.0, 1.7])
+    nets = [SimpleNamespace(generate=lambda task: 1), SimpleNamespace(generate=lambda task: 2)]
+    ensemble = Experts([(nets[0], {"a": doc}), (nets[1], {"b": other})])
+    assert ensemble.generate(dict(doc, unrelated=None)) == 1
+    assert ensemble.generate(other) == 2
+    with pytest.raises(ValueError):
+        Experts([(nets[0], {"a": doc}), (nets[1], {"b": doc})])
+
+
+def test_delayed_observation_requires_only_captured_positions():
+    from supermimic.badminton.g1_cycle_sensor import Sensor
+    from supermimic.badminton.video_flight import DRAG, flight
+
+    sensor = Sensor(noise=0.002, delay=3)
+    a, b = sensor.start(344), sensor.start(344)
+    pos, vel = flight(np.array([-29.0, 2.0, 17.0]), np.arange(68) * 0.01, k=DRAG * 1.015)
+    pos += [3.0, -0.6, 2.0]
+    for j in range(68):
+        x = a.read(j, pos[j])
+        y = b.read(j, pos[j] if j < 65 else pos[j] + [2.0, 1.0, 3.0])
+        if j < 4:
+            assert x is None and y is None
+        else:
+            np.testing.assert_array_equal(x, y)
+    assert np.linalg.norm(x[:3] - pos[67]) < 0.005
+    assert np.linalg.norm(x[3:] - vel[67]) < 0.018
+    assert abs(a.drag - 1.015 * DRAG) < 0.002
+    assert a.n == 65
+    with pytest.raises(ValueError, match="position"):
+        a.read(68, np.r_[pos[-1], vel[-1]])
+    with pytest.raises(ValueError, match="tick"):
+        a.read(69, pos[-1])
+    with pytest.raises(ValueError, match="Invalid"):
+        Sensor(delay=-1)
+
+
+def test_sensor_respects_period_and_loss_on_a_new_shot():
+    from supermimic.badminton.g1_cycle_sensor import Sensor
+
+    sensor = Sensor(delay=2, noise=0.003, period=2, loss=0.07)
+    earlier = sensor.start(91, stroke=0)
+    later = sensor.start(91, stroke=1)
+    for i in range(16):
+        a = earlier.read(i, np.array([1.0, 0.0, 2.0]) + i * np.array([0.1, 0.01, 0.12]))
+        b = later.read(i + 311, np.array([1.0, 0.0, 2.0]) + i * np.array([0.1, 0.01, 0.12]))
+        if i < 4:
+            assert a is None and b is None
+    assert 2 <= earlier.n <= 7 and 2 <= later.n <= 7
+    assert np.isfinite(a).all() and not np.array_equal(a, b)
+
+
+def test_support_policy_separates_points_and_excludes_nonstanding(tmp_path):
+    from supermimic.badminton.g1_cycle_curriculum import SupportStarts
+
+    q = np.zeros((5, 36))
+    q[:, 0] = np.arange(5) * 0.01
+    q[:, 2] = 0.75
+    q[:, 3] = 1.0
+    q[2, 2] = 0.42
+    q[3, 7] = np.nan
+    v = np.zeros((5, 35))
+    v[4, 1] = 1.2
+    np.savez(tmp_path / "init_01.npz", q=q, v=v, name=["strike"] * 5, seed=[7, 10, 13, 14, 15])
+    bank = SimpleNamespace(names=["strike", "alt"], q=torch.zeros(2, 1, 36))
+    starts = SupportStarts([tmp_path], bank, "cpu", 1.0)
+    for train in (False, True):
+        q0 = torch.ones(8, 36)
+        v0 = torch.ones(8, 35)
+        idx = torch.arange(8) % 2
+        selected = starts.reset(q0, v0, idx, torch.Generator().manual_seed(663), train)
+        assert torch.equal(selected, idx == 0)
+        assert torch.allclose(q0[selected, 0], torch.full((4,), 0.01 if train else 0.0))
+        assert torch.all(v0[selected] == 0)
+        assert torch.all(q0[~selected] == 1) and torch.all(v0[~selected] == 1)
+
+
+def test_warp_and_native_running_factors_agree_at_zero_and_at_limit():
+    from supermimic.badminton.g1_cycle_curriculum import coefficients
+    from supermimic.badminton.g1_cycle_field import polynomial
+
+    x = np.array([[0.0, 0.0], [0.13, -0.065], [-0.47, 0.4]])
+    factors = coefficients(torch.as_tensor(x), 0.19, 0.8).numpy()
+    expected = [polynomial(r * min(0.8 / 0.19, 1.0 / max(np.linalg.norm(r), 1.0e-12))) for r in x]
+    np.testing.assert_allclose(factors, np.array(expected), atol=1.0e-12)
+
+
+def test_preparatory_step_writes_only_future_motor_references():
+    from supermimic.badminton.g1_cycle_route import Step, before_stroke
+
+    q = np.zeros((21, 36))
+    q[:, :2] = [2.0, 3.0]
+    p = SimpleNamespace(
+        step=5,
+        u=np.zeros((20, 29)),
+        nom=q.copy(),
+        speed=np.zeros((21, 35)),
+        K=np.zeros((20, 29, 70)),
+        d=SimpleNamespace(qpos=q[0].copy()),
+        starts=np.array([[2.0, 3.0]]),
+        translation=np.array([0.1, 0.2]),
+        docs=[dict(lead=3, finish_home=[1.0, 2.0])],
+        book=[dict(ctrl=np.zeros((6, 29)))],
+        plan=dict(hits=np.zeros((21, 8))),
+    )
+    plan = dict(q=q[:5], v=np.ones((5, 35)), K=np.ones((4, 29, 70)), ctrl=np.ones((4, 29)))
+    step = Step("step300", np.array([-0.3, 0.0]), plan, np.array([2.0, 3.0]))
+    with pytest.raises(ValueError, match="Insufficient time"):
+        before_stroke(p, 0, 8, step)
+    assert before_stroke(p, 0, 9, step) == 5
+    np.testing.assert_allclose(p.d.qpos, q[0])
+    np.testing.assert_array_equal(p.nom[:5], q[:5])
+    np.testing.assert_array_equal(p.u[:5], 0.0)
+    np.testing.assert_array_equal(p.u[5:9], 1.0)
+    np.testing.assert_allclose(p.nom[9, :2], [1.8, 3.2])
+    np.testing.assert_allclose(p.nom[-1, :2], [0.8, 2.2])
+    np.testing.assert_allclose(p.plan["hits"][12, 1:3], [-0.2, 0.2])
+
+
+def test_recovery_is_causal_and_cannot_overlap_a_booked_run():
+    from supermimic.badminton.g1_cycle_route import Ready
+
+    recovery = Ready.__new__(Ready)
+    recovery.name = "ready20"
+    recovery.threshold = 0.075
+    recovery.origin = np.zeros(2)
+    recovery.b = dict(ctrl=np.ones((4, 29)), q=np.zeros((5, 36)), v=np.ones((5, 35)), K=np.ones((4, 29, 70)))
+    q = np.zeros(36)
+    q[2] = 0.74
+    p = SimpleNamespace(
+        free=6,
+        step=4,
+        u=np.zeros((12, 29)),
+        nom=np.zeros((13, 36)),
+        K=np.zeros((12, 29, 70)),
+        speed=np.zeros((13, 35)),
+        last_stroke=0,
+        docs=[dict(lead=32)],
+        d=SimpleNamespace(qpos=q, qvel=np.zeros(35)),
+        stance=np.array([-3.65, -0.48]),
+        translation=np.array([0.3, 0.15]),
+    )
+    entry = {}
+    assert not recovery.book(p, 4, entry)
+    p.free = 4
+    assert not recovery.book(p, 4, entry)
+    q[7] = 0.12
+    original = q.copy()
+    assert recovery.book(p, 4, entry)
+    assert entry["ready"] == "ready20" and p.free == 8
+    assert not recovery.book(p, 4, entry)
+    np.testing.assert_array_equal(p.d.qpos, original)
+    np.testing.assert_array_equal(p.u[:4], 0.0)
+    np.testing.assert_array_equal(p.u[4:8], 1.0)
+    np.testing.assert_array_equal(p.u[8:], 0.0)
+    np.testing.assert_allclose(p.nom[5, :2], [-3.35, -0.33])
+
+
+def test_specialized_arm_policy_overrides_transfer_only_at_same_instant():
+    from supermimic.badminton.g1_cycle_reach import wrist_stages
+
+    early = SimpleNamespace(window=12, keys=["central"], transfer=True)
+    late = SimpleNamespace(window=6, keys=["central"], transfer=True)
+    specialized = SimpleNamespace(window=6, keys=["lateral"])
+    actors = [early, late, specialized]
+    assert wrist_stages(actors, "lateral", "central") == [early, specialized]
+    assert wrist_stages(actors, "central", "central") == [early, late]
+    assert wrist_stages(actors, "other", "other") == []
+
+
+def test_dynamic_aim_matches_full_contact_recalculation():
+    from supermimic.badminton.g1_cycle_curriculum import vary_return
+
+    rng = np.random.default_rng(238)
+    end = rng.normal(size=(23, 8))
+    end[:, 7] = rng.uniform(0.4, 7.0, size=len(end))
+    forecast = rng.normal(size=(23, 6))
+    desired = rng.normal(size=(23, 3)) * 11.0
+    jitter = rng.normal(size=desired.shape)
+    desired_copy = desired.copy()
+    change = vary_return(
+        *(torch.as_tensor(a) for a in (desired, forecast[:, 3:], end[:, 7], jitter)), margin=0.15
+    )
+    expected = residual(end, forecast, desired + jitter, 0.15) - residual(end, forecast, desired, 0.15)
+    np.testing.assert_allclose(change.numpy(), expected, atol=1.0e-12)
+    np.testing.assert_array_equal(desired, desired_copy)
+
+
+def test_randomized_actuation_does_not_move_floating_base_and_has_zero_limit():
+    from supermimic.badminton.g1_cycle_curriculum import randomize_start
+
+    q = torch.zeros(256, 36)
+    q[:, 3] = 1.0
+    v = torch.zeros(256, 35)
+    q0 = q.clone()
+    for amplitude in (0.0, 0.8):
+        bias, lag = randomize_start(q, v, torch.Generator().manual_seed(123), amplitude)
+        assert q[:, 7:].abs().max() <= 0.0027 * amplitude
+        assert v[:, 6:].abs().max() <= 0.05 * amplitude
+        assert bias.abs().max() <= 0.0016 * amplitude
+        assert 0.0 <= lag.min() and lag.max() <= 0.042 * amplitude
+        torch.testing.assert_close(q[:, :7], q0[:, :7])
+        torch.testing.assert_close(v[:, :3], torch.zeros_like(v[:, :3]))
+    assert 0 < torch.sum(lag == 0.0) < len(q)
+    with pytest.raises(ValueError):
+        randomize_start(q, v, torch.Generator(), 2.5)
+
+
+def test_generalization_pairs_record_changed_action_and_real_displacement():
+    from supermimic.badminton.g1_cycle_native import paired
+
+    a = dict(
+        key="a",
+        seed=24,
+        level=1.0,
+        initial_ball=[1.0, 0.0, 2.0, -14.0, -2.0, 4.0],
+        initial_xy=[-3.0, 0.0],
+        lateral_m=-0.50,
+        chosen="a",
+        return_stable=True,
+        bilateral_cycle=True,
+        point=[-4.0, 0.3],
+        takeoff_xy=[-4.0, 0.25],
+        root_scheduled=[-4.0, 0.28],
+    )
+    b = dict(
+        a,
+        lateral_m=0.50,
+        chosen="b",
+        initial_ball=[1.0, 0.0, 2.0, -14.0, 2.0, 4.0],
+        point=[-4.0, 1.3],
+        takeoff_xy=[-4.0, 1.14],
+    )
+    out = paired([a, b], include_switch=True)["a"]
+    assert out["total"] == out["switched"] == out["both_strict"] == 1
+    assert out["root_at_takeoff"]["median_m"] == pytest.approx(0.89)
+    assert paired([a, b])["a"]["both_strict"] == 0
+    c = dict(b, initial_ball=[2.0, 0.0, 2.0, -14.0, 2.0, 4.0])
+    assert paired([a, c], include_switch=True)["a"]["origin_changed"] == 1
+
+
+def test_placement_credit_requires_actual_rally_progress():
+    from supermimic.badminton.g1_cycle_tactic import examples
+
+    d = dict(shot="a", aim=dict(receiver="b"))
+    entries = [d, d, dict(shot=None, aim=None)]
+    assert list(examples(dict(decisions=entries, stable=True, nets=0))) == [("a", "b", 0.0)] * 2
+    win = list(examples(dict(decisions=entries, stable=True, nets=4)))
+    assert win[0][2] == pytest.approx(1.0)
+    assert 0 < win[1][2] < win[0][2]
+
+
+def test_picker_and_aim_are_independent_of_global_home():
+    from supermimic.badminton.g1_cycle_aim import observation
+    from supermimic.badminton.g1_cycle_picker import describe
+
+    a = dict(goal(), incoming=[-6.0, 0.2, -7.0], outgoing=[38.0, 1.0, -3.0])
+    b = a.copy()
+    for k in ("home", "finish_home", "point"):
+        b[k] = np.array(a[k])
+        b[k][:2] += [1.1, -0.3]
+    np.testing.assert_allclose(describe([a]), describe([b]))
+    frame = Stance(a["home"], [0.4, 0.15], 0.153)
+    s = np.r_[a["point"], a["incoming"]]
+    world = np.r_[frame.global_position(s[:3]), s[3:] @ frame.R.T]
+    target = a["outgoing"] @ frame.R.T
+    np.testing.assert_allclose(observation(a, world, target, frame.R, frame.t), 0.0, atol=1.0e-10)
+
+
+def test_braking_branch_is_sensitive_to_forward_elbow_speed_only():
+    from supermimic.badminton.g1_cycle_probe import error, overshoot
+    from supermimic.badminton.g1_cycle_wrist import Wrist
+
+    y = np.zeros((2, 17))
+    y[:, 15] = 1.92
+    y[:, 16] = [-24.0, 24.0]
+    np.testing.assert_allclose(overshoot(y), [0.0, 0.12])
+    err = error(y, np.zeros(3))
+    assert err.shape == (2, 7) and err[0, -1] == 0.0 and err[1, -1] > 0.0
+    np.testing.assert_allclose(err[:, :-1], error(y[:, :15], np.zeros(3)))
+    model = Wrist(114, 32, 0.24)
+    x = torch.randn(256, 114)
+    model.initialize(x, torch.randn(256, 14) * 0.11)
+    x[:, :7] = x[:, 112] = 0.0
+    torch.testing.assert_close(model(x), torch.zeros(len(x), 14))
+    x[:, 112] = 0.21
+    assert torch.isfinite(model(x)).all() and 0.0 < model(x).abs().max() <= 0.24
+
+
+def test_check_sources_before_launch(tmp_path):
+    from supermimic.badminton.g1_cycle_paths import validate
+
+    args = SimpleNamespace(
+        radius=0.18, workers=1, threads=1, loops=3, directions=[0, 1], skills=[tmp_path / "missing_left"]
+    )
+    with pytest.raises(FileNotFoundError):
+        validate(args)
+
+
+def test_all_stationary_reset_policies_have_unique_commands():
+    from argparse import Namespace
+
+    from supermimic.badminton.g1_cycle_step import examples
+
+    args = Namespace(radius=0.0, workers=1, threads=1, loops=17, directions=12, ready=True)
+    jobs = examples(args)
+    assert len(jobs) == len({j[0] for j in jobs}) == 8
+    for name, hand, displacement, opts in jobs:
+        assert name == f"ready{opts.take}_{hand}"
+        np.testing.assert_array_equal(displacement, 0.0)
+    args.ready, args.take = False, 20
+    assert len(examples(args)) == 2
+
+
+def test_pressure_midcourt_without_random_spread(monkeypatch):
+    from supermimic.badminton import g1_cycle_match as match
+
+    p = SimpleNamespace(docs=[dict(outgoing=[8.0, 0.0, 10.0])], lift_width=0.25, scatter=0.0)
+    other = SimpleNamespace(
+        free=0,
+        available=lambda: np.ones(1, dtype=bool),
+        leads=np.array([0.7]),
+        world_points=np.array([[4.0, 1.0, 1.2]]),
+        world_starts=np.array([[2.0, 0.0]]),
+        names=["receive"],
+        docs=[dict(outgoing=[-8.0, 0.0, 10.0])],
+    )
+    monkeypatch.setattr(match, "shoot", lambda x, t, steps: np.tile([8.0, 0.0, 10.0], (len(t), 1)))
+    _, target = match.request(p, other, 0, np.zeros(6), 0, "pressure")
+    assert target["receiver"] == "receive"
+    assert "offset" not in target
+
+
+def test_fast_swing_teacher_can_trade_speed_for_a_braking_margin():
+    from supermimic.badminton.g1_cycle_probe import error
+
+    y = np.zeros((2, 17))
+    goal = np.array([50.0, 0.0, 0.0])
+    y[:, 3:6] = [[47.0, 0.0, 0.0], [50.0, 3.0, 0.0]]
+    y[:, 15:17] = [1.98, 24.0]
+    base = error(y, goal)
+    revised = error(y, goal, brake_weight=3.0, speed_slack=3.0)
+    np.testing.assert_allclose(revised[0, :3], base[0, :3] / 3.0)
+    np.testing.assert_allclose(revised[1, :3], base[1, :3])
+    np.testing.assert_allclose(revised[:, -1], base[:, -1] * 3.0)
+    np.testing.assert_allclose(revised[:, 3:-1], base[:, 3:-1])
+    with pytest.raises(ValueError):
+        error(y, goal, speed_slack=0.0)
+
+
+def test_mobile_stroke_rebases_the_goal_without_moving_the_robot():
+    from supermimic.badminton.g1_cycle_route import align, refresh_points
+
+    p = SimpleNamespace(
+        relative_starts=True,
+        stance=np.array([-2.15, -1.52]),
+        translation=np.array([0.12, -0.05]),
+        starts=np.array([[-2.15, 0.26], [-3.65, -0.48]]),
+        points=np.array([[-1.6, 0.56, 1.0], [-4.84, -1.3, 2.5]]),
+        frame=Stance([-2.15, 0.26], [-0.08, 0.25], 0.2),
+        d=SimpleNamespace(qpos=np.array([-2.01, -1.59, 0.74]), qvel=np.array([0.1, 0.03, 0.02])),
+    )
+    before = p.stance + p.translation
+    refresh_points(p)
+    np.testing.assert_allclose(
+        p.world_starts, np.tile(p.frame.global_position(np.r_[before, 0.0])[:2], (2, 1))
+    )
+    np.testing.assert_allclose(p.world_points[0], p.frame.global_position(np.r_[before + [0.55, 0.3], 1.0]))
+    original = p.world_points.copy()
+    align(p, 1)
+    np.testing.assert_allclose(p.stance + p.translation, before)
+    np.testing.assert_allclose(p.stance, p.starts[1])
+    refresh_points(p)
+    np.testing.assert_allclose(p.world_points, original)
+    np.testing.assert_allclose(p.d.qpos, [-2.01, -1.59, 0.74])
+    np.testing.assert_allclose(p.d.qvel, [0.1, 0.03, 0.02])
+
+
+def test_gpu_course_matches_native_early_and_replacing_arms(tmp_path):
+    from supermimic.badminton.g1_aim import basis
+    from supermimic.badminton.g1_cycle_reflex import Reflex, descriptor
+    from supermimic.badminton.g1_cycle_swing import SwingBank
+
+    hand = "left"
+    names = ["first_left", "second_left", "pass_left"]
+    span = torch.linspace(0.13, 0.79, 29)
+    actors, files = [], []
+    for i in range(2):
+        module = Reflex(83, 8 + i, 0.37).eval()
+        output = tmp_path / (names[i] + ".pt")
+        torch.save(
+            dict(
+                version=1,
+                width=83,
+                window=4 + i,
+                models={names[i]: module.state_dict()},
+                config=dict(hidden=8 + i, limit=0.37, residual=i == 0),
+            ),
+            output,
+        )
+        actors.append(module)
+        files.append(output)
+    bank = SimpleNamespace(names=names, docs={k: dict(point=[1.0, 0.0, 1.0]) for k in names})
+    swings = SwingBank(files, None, bank, {}, hand, span)
+    ix = torch.tensor([1, 0, 2, 0])
+    lead = torch.tensor([8, 9, 9, 13])
+    dx = torch.randn(4, 70) * 0.01
+    forecasts = torch.randn(4, 6)
+    desired = torch.randn(4, 3)
+    swings.reset(ix, lead, forecasts, desired)
+    base = torch.ones(4, 29) * 0.25
+    guided = base + 0.11
+    policy = base + 0.15
+    for k in range(14):
+        actual = swings.apply(k, dx, base, guided, policy)
+        expected = policy.clone()
+        for row, i in enumerate(ix.tolist()):
+            if i == 2 or k >= lead[row] or k < lead[row] - (4 + i):
+                continue
+            x = descriptor(dx[row : row + 1], forecasts[row : row + 1], desired[row : row + 1])
+            M = basis(hand, np.arange(5 + i), span.numpy())
+            inc = actors[i](x)[0].detach().numpy() @ M[:, int(k - lead[row] + 4 + i), 15:22]
+            expected[row, 15:22] = (guided if i == 0 else base)[row, 15:22] + torch.as_tensor(inc)
+        torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(base, torch.full_like(base, 0.25))
+
+
+def test_waiting_for_a_translated_motion_keeps_the_current_support_target():
+    from supermimic.badminton.g1_cycle_native import Motor
+    from supermimic.badminton.g1_cycle_route import align, before_stroke
+
+    start = np.array([-3.65, -0.48])
+    other = np.array([-2.15, 0.26])
+    b = dict(
+        ctrl=np.zeros((6, 29)),
+        v=np.zeros((7, 35)),
+        q=np.zeros((7, 36)),
+        K=np.zeros((6, 29, 70)),
+        rest_gain=np.zeros((29, 70)),
+        hits=np.zeros((7, 8)),
+    )
+    b["q"][:, :2] = other
+    p = SimpleNamespace(
+        relative_starts=True,
+        step=2,
+        dt=0.0005,
+        book=[b],
+        starts=other[None, :],
+        docs=[dict(home=other, finish_home=other, lead=3)],
+        stance=start,
+        translation=np.zeros(2),
+        ready=lambda xy: (np.r_[xy, np.zeros(34)], np.zeros(29)),
+    )
+    Motor.reserve(p, 0, 12, 7, in_progress=True)
+    align(p, 0)
+    before_stroke(p, 0, 12, None)
+    np.testing.assert_allclose(p.nom[:, :2], np.tile(start, (len(p.nom), 1)))
+
+
+def test_portable_course_can_resume_without_original_paths(tmp_path):
+    import json
+    import shutil
+
+    from supermimic.badminton import g1_cycle_bundle as tools
+
+    source = tmp_path / "input"
+    course = source / "train01"
+    support = source / "supports"
+    course.mkdir(parents=True)
+    support.mkdir()
+    output = tmp_path / "bundle"
+    np.savez(support / "init_0001.npz", v=np.ones(1))
+    (source / "init.pt").write_bytes(b"model")
+    (source / "actor.pt").write_bytes(b"reflex")
+    config = dict(
+        version=1,
+        width=195,
+        keys=["one_left", "two_right"],
+        probe=False,
+        worlds=4096,
+        out=str(course),
+        model=str(source / "init.pt"),
+        resume=str(source / "init.pt"),
+        support_data=[str(support)],
+        reflex=[str(source / "actor.pt")],
+        iterations=7,
+    )
+    (course / "config.json").write_text(json.dumps(config))
+    tools.export(source, output, [], courses=["train01"])
+    shutil.rmtree(source)
+    index = tools.check(output)
+    command = tools.course_arguments(output, index, "train01", iterations=2)
+    assert not any(str(source) in arg for arg in command)
+    assert "--no-probe" in command
+    assert command[command.index("--iterations") + 1] == "2"
+    assert command[command.index("--worlds") + 1] == "4096"
+    assert command[command.index("--resume") + 1] == str(output / "init.pt")
+    assert command[command.index("--support-data") + 1] == str(output / "supports")
+    (output / "supports" / "init_extra.npz").write_bytes(b"untracked")
+    with pytest.raises(ValueError):
+        tools.course_arguments(output, index, "train01")
+    (output / "actor.pt").write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        tools.check(output)
+
+
+def test_route_training_records_only_decision_features_and_real_step():
+    from supermimic.badminton.g1_cycle_branches import Branches
+    from supermimic.badminton.g1_cycle_picker import decide
+
+    p = SimpleNamespace(
+        translation=np.array([1.0, 0.1]),
+        starts=np.array([[-3.65, -0.48], [-2.15, 0.26]]),
+        points=np.array([[-3.2, -0.48, 1.0], [-1.7, 0.26, 1.0]]),
+    )
+    G = np.zeros((2, 14))
+    G[:, 0] = 1.0
+    ii = np.array([1, 0, 1])
+    js = np.array([0, 1, 1])
+    c = p.points[ii] + np.array([[-1.5, -0.74, 0.0], [0.3, 0, 0.0], [-1.2, -0.74, 0.0]])
+    s = [None, SimpleNamespace(offset=np.array([0.3, 0.0]), ticks=64)]
+    h = np.c_[c + [0.1, 0.05, 0.0], np.ones((3, 3))]
+    x = decide(G, p, ii, js, h, c, s, None)
+    np.testing.assert_allclose(x[:, 14:17], np.tile([0.1, 0.05, 0.0], (3, 1)))
+    np.testing.assert_allclose(x[:, -3:-1], np.array([[-1.5, -0.74], [0.0, 0.0], [-1.5, -0.74]]), atol=1e-8)
+    ranks = Branches(G, 111, 3)
+    picked = []
+    for j in range(3):
+        ranks.at = j
+        cost = ranks(p, ii, js, np.array([0.3, 0.1, 0.2]), h, c, s, np.array([0.3, 0.1, 0.2]), None)
+        k = np.argmin(cost)
+        np.testing.assert_allclose(ranks.x, x[k])
+        picked.append(k)
+    assert picked[0] == 1 and set(picked) == {0, 1, 2}
+
+
+def test_two_hands_comparison_requires_same_checkpoint_and_complete_finish():
+    from supermimic.badminton.g1_cycle_compare import opposite_end
+
+    def take(hand):
+        return SimpleNamespace(
+            side=hand,
+            hit=1.98,
+            t1=2.30,
+            trace=dict(t=np.array([0.0, 20.0])),
+            info=dict(
+                config=dict(keys=[str(hand)], policy="same", seed=hand),
+                aim=[dict(side=hand, free=3.67, shot="ret"), dict(side=hand, start=4.15, shot="defend")],
+            ),
+        )
+
+    a, b = take(0), take(1)
+    assert opposite_end(a, b) == pytest.approx(4.15)
+    b.info["config"]["policy"] = "different"
+    with pytest.raises(ValueError):
+        opposite_end(a, b)
+
+
+def test_fresh_shuttle_uses_seed_without_recorded_opening_or_target():
+    from supermimic.badminton import g1_cycle_bundle as tools
+
+    entry = dict(
+        kind="match",
+        config=dict(keys=["get71_left"], seed=123, opening=[0.0] * 6, zone="front", trials=1),
+        expected=dict(contacts=8),
+    )
+    opts = tools.fresh_config(entry, 31015, 31.0)
+    assert opts["opening"] is None and opts["seed"] == 31015 and opts["zone"] == "front"
+    assert "expected" not in opts and opts["trials"] == 1
+    assert opts["duration"] == 31.0 and entry["config"]["opening"] == [0.0] * 6
+    state = [3.0, 0.0, 1.7, -16.0, 0.0, 8.0]
+    single = tools.fresh_config(entry, 317, 7.0, state)
+    assert single["opening"] == state and single["zone"] is None
+    for bad in ([1.0] * 5, [np.inf] * 6, [2.0, 0.0, 0.0, -12.0, 0.0, 8.0]):
+        with pytest.raises(ValueError):
+            tools.fresh_config(entry, 317, 7.0, bad)
+    with pytest.raises(ValueError):
+        tools.fresh_config(dict(entry, kind="trials"), 317, 7.0)
+    with pytest.raises(ValueError):
+        tools.fresh_config(dict(entry, config={"keys": ["a", "b"]}), 317, 7.0)
+    with pytest.raises(ValueError):
+        tools.fresh_config(entry, 0, float("nan"))
+
+
+def test_new_play_relocates_assets_and_rejects_bundle_subdirectories(tmp_path):
+    from supermimic.badminton import g1_cycle_bundle as tools
+
+    refs = dict(files={"reflex/arm.pt": "a", "goal.pt": "b"})
+    cfg = {"model": "goal.pt", "reflex": ["reflex/arm.pt"], "seed": 8191}
+    new = tools.resolve_assets(tmp_path, refs, cfg)
+    assert new == {
+        "model": str(tmp_path / "goal.pt"),
+        "reflex": [str(tmp_path / "reflex/arm.pt")],
+        "seed": 8191,
+    }
+    assert cfg["reflex"] == ["reflex/arm.pt"]
+    with pytest.raises(ValueError):
+        tools.resolve_assets(tmp_path, refs, dict(cfg, policy="missing.pt"))
+    for out in [tmp_path, tmp_path / "descendant"]:
+        with pytest.raises(ValueError, match="outside"):
+            tools.play(tmp_path, out, "x", 214, 6.0)
+        with pytest.raises(ValueError, match="outside"):
+            tools.run(tmp_path, out, ["x"])
+
+
+def test_turn_prior_keeps_launch_and_rest_fixed_and_trunk_heading_at_contact():
+    from supermimic.badminton.g1_cycle_paths import pivot
+
+    q = np.zeros((4, 36))
+    q[:, 3] = 1.0
+    q[:, :2] = [[1.0, -2.0], [2.0, -2.0], [3.0, -2.0], [1.0, -2.0]]
+    v = np.zeros((4, 35))
+    v[1:3, 0] = 1.0
+    old = q.copy()
+    angle = 0.20
+    pivot(q, v, np.array([[0.0, 0.0], [0.50, 1.0], [1.0, 0.0], [0.0, 0.0]]), angle)
+    np.testing.assert_array_equal(q[[0, -1]], old[[0, -1]])
+    np.testing.assert_allclose(q[2, :2], [1.0 + 2 * np.cos(angle), -2.0 + 2 * np.sin(angle)])
+    np.testing.assert_allclose(np.square(q[:, 3:7]).sum(1), 1.0)
+    np.testing.assert_allclose(2 * np.arctan2(q[:, 6], q[:, 3]) + q[:, 19], 0.0, atol=1.0e-9)
+    assert v[1, 5] == pytest.approx(angle) and v[1, 18] == pytest.approx(-angle)
+    assert v[1, 1] == pytest.approx(np.sin(angle * 0.5) + angle * np.cos(angle * 0.5))
+    pivot(q, v, np.array([[0.0, 0.0], [0.50, 1.0], [1.0, 0.0], [0.0, 0.0]]), -angle)
+    np.testing.assert_allclose(q, old, atol=1e-12)
+    np.testing.assert_allclose(v[:, :2], [[0, 0], [1, 0], [1, 0], [0, 0]], atol=1.0e-12)
+
+
+def test_routing_never_uses_low_margin_shots_to_pad_contacts():
+    from supermimic.badminton.g1_cycle_picker import rank_cost
+
+    p = np.array([[0.99, 0.25, 0.0, 0.72, 0.1], [0.8, 0.63, 0.25, 0.04, 0.09], [0.4, 0.4, 0.0, 0.01, 0.3]])
+    costs = np.array([0.01, 0.07, 0.17])
+    old = costs - 0.25 * (p @ np.array([0.12, 1.0, 0.65, -0.82, -0.23]))
+    np.testing.assert_allclose(rank_cost(p, costs, 0.25), old)
+    safe = rank_cost(p, costs, 0.25, 1.5, -0.08)
+    assert np.isinf(safe[0]) and np.argmin(safe) == 1
+    assert np.isinf(rank_cost(p, costs, 0.25, 1.5, 0.85)).all()
+    np.testing.assert_array_equal(costs, [0.01, 0.07, 0.17])
+    with pytest.raises(ValueError):
+        rank_cost(p, costs, 0.25, -1.0, None)
+    with pytest.raises(ValueError):
+        rank_cost(p, costs, 0.25, 1.0, np.nan)
+
+
+def test_half_recovery_ends_at_shifted_stance_without_timing_or_racket_leak():
+    from supermimic.badminton.g1_cycle_paths import displace
+
+    z = np.array([[0.0, 0.0], [0.5, 2.0], [1.0, 0.0], [0.5, -2.0], [0.0, 0.0]])
+    q, v = np.zeros((6, 36)), np.zeros((6, 35))
+    q[:, 2] = 0.74
+    d = np.array([0.2, -0.3])
+    displace(q, v, z, 2, d, 0.5)
+    np.testing.assert_allclose(q[0, :2], 0.0)
+    np.testing.assert_allclose(q[2, :2], d)
+    np.testing.assert_allclose(q[-2:, :2], np.tile(0.5 * d, (2, 1)))
+    np.testing.assert_allclose(v[:, :2], np.outer([0.0, 2.0, 0.0, -1.0, 0.0, 0.0], d))
+    np.testing.assert_allclose(q[:, 2], 0.74)
+    np.testing.assert_allclose(q[:, 3:], 0.0)
+    with pytest.raises(ValueError):
+        displace(q, v, z, 2, d, 2.0)
+
+
+def test_gpu_training_sensor_only_consumes_delivered_positions():
+    from supermimic.badminton.g1_cycle_sight import Positions
+    from supermimic.badminton.video_flight import flight
+
+    rng = np.random.default_rng(5)
+    xyz = rng.uniform([1.0, -1.0, 1.4], [4.0, 1.0, 2.1], (40, 3))
+    v = rng.uniform([-28.0, -3.0, 4.0], [-8.0, 3.0, 15.0], (40, 3))
+
+    def frame(i):
+        delta, speed = flight(v, i * 0.01, steps=max(16, i * 2))
+        return torch.tensor(xyz + delta, dtype=torch.float32), torch.tensor(speed, dtype=torch.float32)
+
+    ref = frame(0)[0]
+    a = Positions(ref, 50, seed=13, noise=0.0, delay=2, loss=0.0)
+    b = Positions(ref, 50, seed=13, noise=0.0, delay=2, loss=0.0)
+    for k in range(34):
+        p, s = frame(k)
+        x = a.read(k, p)
+        y = b.read(k, p + float(k == 7) * 0.01)
+        if k < 9:
+            torch.testing.assert_close(x, y, atol=0.0, rtol=0.0)
+        if k == 9:
+            assert not torch.equal(x, y)
+        if k < 3:
+            assert not a.ready.any()
+        elif k > 8:
+            assert a.ready.all()
+            assert torch.max(torch.abs(x[:, 3:] - s)) < 0.07
+            assert torch.max(torch.abs(x[:, :3] - p)) < 0.004
+    with pytest.raises(ValueError):
+        a.read(34, torch.cat((p, s), 1))
+    with pytest.raises(ValueError):
+        a.read(35, p)
+
+
+def test_estimated_flight_sets_timing_without_a_secret_serve_timestamp():
+    from supermimic.badminton.g1_cycle_sight import live_residual, rendezvous
+    from supermimic.badminton.video_flight import flight
+
+    raw = np.array([[-17.0, -1.0, 12.0], [-15.0, 1.0, 8.0]], dtype="f")
+    pos = np.array([[2.0, 0.0, 1.8], [1.7, 0.2, 1.9]], dtype="f")
+    target, speed = flight(raw, np.array([1.43, 1.11]), steps=128)
+    state = torch.tensor(np.c_[pos, raw])
+    lead = torch.tensor([125, 105])
+    delay, pred = rendezvous(state, torch.Tensor(pos + target), lead, 8, 147)
+    assert delay.tolist() == [26, 14]
+    np.testing.assert_allclose(pred.numpy(), np.c_[pos + target, speed], atol=0.0015)
+    ep = torch.rand((2, 8))
+    desired = torch.tensor([[31.0, 2.0, -2.0], [14.0, -1.0, 8.0]])
+    margin = torch.tensor([0.0, 0.2])
+    compare = residual(ep.numpy(), pred.numpy(), desired.numpy(), margin.numpy())
+    np.testing.assert_allclose(live_residual(ep, pred, desired, margin).numpy(), compare, atol=0.0001)
+    # A target on the wrong side of the timing window cannot move the body early.
+    delay, _ = rendezvous(state, state[:, :3], lead, 8, 147)
+    assert (delay >= 8).all() and (delay <= 147).all()
+
+
+def test_predecision_control_holds_support_before_any_aim_is_available():
+    from supermimic.badminton.g1_cycle_rl import Course
+
+    task = Course.__new__(Course)
+    task.holding = True
+    task.args = SimpleNamespace(motor_noise=0.0)
+    task.bank = SimpleNamespace(prefix=4, K=torch.zeros(1, 5, 29, 70), ctrl=torch.randn(1, 5, 29))
+    task.idx = torch.zeros(2, dtype=torch.long)
+    task.delay = torch.full((2,), 4)
+    task.end = torch.full((2,), 9)
+    task.scale = task.span = torch.ones(29)
+    cmd = task.command(0, torch.randn(2, 70), torch.randn(2, 29))
+    torch.testing.assert_close(cmd, task.bank.ctrl[0, 0].expand_as(cmd))
+
+
+def test_training_plan_does_not_use_supervised_arrival_or_true_shuttle_velocity():
+    from supermimic.badminton.g1_cycle_sight import SensedPlan
+    from supermimic.badminton.video_flight import flight
+
+    a = np.array([[2.55, 0.0, 1.7]])
+    v = np.array([[-17.0, -0.85, 12.0]])
+
+    def point(t):
+        return torch.Tensor(a + flight(v, t * 0.01)[0])
+
+    def plan(secret):
+        cfg = SimpleNamespace(
+            sight_watch=8, sight_noise=0.003, sight_delay=2, sight_loss=0.0, tail=50, request_noise=0.0
+        )
+        bank = SimpleNamespace(
+            lead=torch.tensor([126]),
+            prefix=147,
+            follow=torch.tensor([120]),
+            q=torch.zeros(1, 1, 36),
+            goal=point(153),
+        )
+        context = SimpleNamespace(
+            args=cfg,
+            bank=bank,
+            ball=torch.cat((point(0), torch.full((1, 3), secret)), dim=1),
+            steps=400,
+            job=torch.full((1, 13), secret),
+            delay=torch.zeros(1, dtype=torch.long),
+            idx=torch.zeros(1, dtype=torch.long),
+            field=None,
+            swing_bank=None,
+            desired=torch.tensor([[42.0, -3.0, -1.0]]),
+            last=torch.zeros((1, 29)),
+            q=torch.zeros(1, 36),
+            shifts=torch.zeros(1),
+            inverse=None,
+            endpoints=torch.zeros(1, 8),
+            maps=torch.eye(7, 8)[None],
+            base_margin=torch.zeros(1),
+            lengths=torch.tensor([22]),
+        )
+        context.observe = lambda k: (None, None)
+
+        def advance(k, dx, u):
+            assert context.holding and torch.count_nonzero(u) == 0
+            context.ball[:, :3].copy_(point(k + 1))
+
+        context.advance = advance
+        run = SensedPlan(context, 542, 1.0)
+        return context, run
+
+    m, x = plan(200.0)
+    n, y = plan(-51.0)
+    assert x.speed_error.item() != y.speed_error.item()
+    assert m.delay.item() > 8
+    torch.testing.assert_close(x.sensor.state, y.sensor.state)
+    for key in ("job", "aim", "start", "arrival", "delay", "lead", "end"):
+        torch.testing.assert_close(getattr(m, key), getattr(n, key))
+
+
+def test_loft_evaluation_needs_no_interception_or_player_goal():
+    from scipy.optimize import brentq
+
+    from supermimic.badminton.g1_cycle_native import court_feed
+    from supermimic.badminton.g1_rally import Air
+
+    yz = []
+    for seed in range(18):
+        left = court_feed("left", 1999420 + seed, "loft")
+        right = court_feed("right", 1999420 + seed, "loft")
+        np.testing.assert_allclose(right, left * [-1, 1, 1, -1, 1, 1])
+        state = Air(0.0, left[:3], left[3:])
+        stop, fault = state.fault()
+        assert fault == "ground" and 0.0 < state.net() < stop
+        landed = state.state(stop)
+        assert abs(landed[0]) <= 6.70 and abs(landed[1]) <= 2.59
+        hit = brentq(lambda t, state=state: state.state(t)[2] - 2.45, 1.15, stop)
+        high = state.state(hit)
+        assert -5.56 < high[0] < -4.04 and abs(high[1]) < 2.38 and high[5] < 0.0
+        yz.append(high[1])
+    assert min(yz) < -1.5 and max(yz) > 1.5
+
+
+def test_braking_teacher_penalizes_hyperextension_and_prefers_idle_at_rest():
+    from supermimic.badminton.g1_cycle_follow import LIMITS, STEPS, candidates, score
+
+    rest = np.zeros((len(LIMITS), STEPS + 1, 71))
+    gains = np.ones(29)
+    original = np.zeros((STEPS, 29))
+    for hand, elbow in [("left", 18), ("right", 25)]:
+        action = candidates(hand, gains, original)
+        assert action.shape == (len(LIMITS), STEPS, 29)
+        assert np.all(action[:, :, elbow] <= 0.0)
+        np.testing.assert_array_equal(action[0], original)
+        assert not np.delete(action, elbow, axis=2).any()
+        lim = np.tile([-2.0, 2.1], (29, 1))
+        before = score(rest, lim, hand)
+        assert np.argmin(before) == 0
+        branch = rest.copy()
+        branch[0, 1, 7 + elbow] = 2.22
+        assert np.argmin(score(branch, lim, hand)) != 0
+        assert not original.any()
+
+
+def test_ready_position_is_fixed_before_a_feed_and_mirrors_depth():
+    from supermimic.badminton.g1_cycle_frame import Stance
+
+    for sign in (-1, 1):
+        home = np.array([sign * 3.65, -0.48])
+        trial = Stance.sample(home, 713, 0.0, 0.0, depth=3.25, lateral=0.05)
+        np.testing.assert_allclose(trial.global_position([*home, 0.74]), [sign * 3.25, 0.05, 0.74])
+        jitter = Stance.sample(home, 981, 0.33, 8.0)
+        changed = Stance.sample(home, 981, 0.33, 8.0, depth=3.25, lateral=0.05)
+        np.testing.assert_allclose(changed.offset - jitter.offset, [-sign * 0.4, 0.53])
+        assert changed.yaw == jitter.yaw
+
+
+def test_court_intent_keeps_smash_in_play_without_setting_the_flight():
+    from supermimic.badminton.g1_cycle_intent import aim
+    from supermimic.badminton.g1_rally import Air
+    from supermimic.badminton.video_flight import DRAG
+
+    ball = np.array([-5.5, 1.72, 2.32, -1.0, 0.0, -6.2])
+    wish = np.array([51.9, 8.5, -6.4])
+    assert Air(0.0, ball[:3], wish).fault()[1] == "net"
+    chosen = aim(ball, wish, DRAG, 1.0)
+    free = Air(0.0, ball[:3], chosen)
+    t, reason = free.fault()
+    assert free.net() < t and reason == "ground"
+    finish = free.state(t)
+    assert 0.0 < finish[0] < 6.70 and abs(finish[1]) < 2.59 and chosen[2] < -0.30
+    np.testing.assert_allclose(aim(ball, wish, DRAG, 0.0), wish)
+    np.testing.assert_allclose(
+        aim(ball * np.array([-1, 1, 1, -1, 1, 1]), wish * [-1, 1, 1], DRAG, 1.0), chosen * [-1, 1, 1]
+    )
+    np.testing.assert_array_equal(wish, [51.9, 8.5, -6.4])
+
+
+def test_intent_can_keep_a_soft_return_and_is_bounded_on_bad_estimates():
+    from supermimic.badminton.g1_cycle_intent import aim
+    from supermimic.badminton.video_flight import DRAG
+
+    wish = np.array([15.0, 0.5, 9.7])
+    np.testing.assert_allclose(aim([-1.4, -0.39, 1.19, -6.0, 1.0, 2.0], wish, DRAG, 1.0), wish, atol=1.0e-7)
+    for bad in (np.zeros(3), -wish):
+        np.testing.assert_allclose(aim([-1.0, 1.0, 0.90], bad, DRAG, 1.0), bad)
+
+
+def test_free_serve_uses_neither_goal_nor_contact_time_and_lands_in_court():
+    import torch
+
+    from supermimic.badminton.g1_cycle_choice import free_launch
+    from supermimic.badminton.g1_rally import Air
+
+    a = free_launch(110, "left", "cpu", 103298)
+    b = free_launch(110, "right", "cpu", 103298)
+    assert a.shape == (110, 6)
+    torch.testing.assert_close(a, b * torch.tensor([-1, 1, 1, -1, 1, 1]))
+    ends = []
+    for row in a.numpy():
+        air = Air(0.0, row[:3], row[3:])
+        stop, fault = air.fault()
+        assert fault == "ground" and air.net() < stop
+        end = air.state(stop)
+        assert -6.70 <= end[0] <= -0.10 and abs(end[1]) <= 2.59
+        ends.append(end[:2])
+    assert np.min(ends, axis=0)[0] < -4.6 and np.max(ends, axis=0)[0] > -2.0
+    assert np.ptp(np.asarray(ends)[:, 1]) > 4.0
+
+
+def test_batched_course_picks_from_observed_flight_and_support_only():
+    import torch
+
+    from supermimic.badminton.g1_cycle_choice import select
+    from supermimic.badminton.g1_cycle_sight import predict
+
+    states = torch.tensor([[2.0, 0.1, 1.8, -12.0, y, 6.4] for y in (-3.0, 3.0, -3.0)])
+    goals = predict(states, torch.full((3,), 81), steps=81)[:, :3]
+    goals = torch.cat([goals[:2], goals[:1] + 0.02])
+    starts = torch.tensor([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0]])
+    ids, times, impact, gap = select(states, starts, goals, starts, torch.tensor([55, 55, 55]), 8, 47, 60)
+    assert ids.tolist() == [0, 1, 2]
+    assert times[:2].tolist() == [34, 34]
+    torch.testing.assert_close(impact[:2, :3], goals[:2], atol=3e-4, rtol=1e-4)
+    assert gap[2] > gap[0] and torch.all(times >= 8)
+    ids2, *_ = select(states.flip(0), starts.flip(0), goals, starts, torch.tensor([55, 55, 55]), 8, 47, 60)
+    assert torch.equal(ids2, ids.flip(0))
+
+
+def test_translated_choice_uses_same_plant_and_no_serve_template():
+    import torch
+
+    from supermimic.badminton.g1_cycle_choice import select
+    from supermimic.badminton.g1_cycle_sight import predict
+
+    state = torch.tensor([[2.0, 0.1, 1.8, -12.0, -3.0, 6.4]])
+    stance = torch.tensor([[-3.6, 0.0]])
+    homes = torch.tensor([[-3.6, 0.0], [-2.1, -0.4]])
+    first = predict(state, torch.tensor([80]), steps=80)[0, :3]
+    goals = torch.stack([first + torch.tensor([0.25, 0.0, 0.0]), first + torch.tensor([1.5, -0.4, 0.0])])
+    before = state.clone(), goals.clone(), stance.clone()
+    lead = torch.tensor([62, 56])
+    fixed = select(state, stance, goals, homes, lead, 8, 47, 62)
+    portable = select(state, stance, goals, homes, lead, 8, 47, 62, portable=True)
+    assert fixed[0].item() == 0
+    assert portable[0].item() == 1 and portable[1].item() == 32
+    assert portable[3].item() < 0.001
+    for actual, original in zip((state, goals, stance), before, strict=True):
+        torch.testing.assert_close(original, actual)
+
+
+def test_extra_routing_choices_are_not_used_as_drill_origins():
+    from types import SimpleNamespace
+
+    import torch
+
+    from supermimic.badminton.g1_cycle_rl import Course
+
+    fake = SimpleNamespace(
+        n=4000,
+        bank=SimpleNamespace(drill_prior=torch.tensor([1.0, 0.0, 0.0, 1.0])),
+        focus=True,
+        probs=torch.tensor([8.0, 0.1, 17.0, 1.0]),
+    )
+    for flag in (False, True):
+        fake.focus = flag
+        ids = Course.sample_indices(fake, torch.Generator().manual_seed(21))
+        assert set(ids.tolist()) == {0, 3}
+        freq = float((ids == 0).float().mean())
+        assert abs(freq - (8.0 / 9.0 if flag else 0.5)) < 0.04
+
+
+def test_placement_critic_uses_only_pre_contact_data_for_its_features():
+    from supermimic.badminton.g1_cycle_sequence import describe, examples, features
+
+    docs = {
+        "run": {
+            "hand": "left",
+            "lead": 140,
+            "follow": 157,
+            "point": [-4.61, 1.0, 2.32],
+            "home": [-3.6, 0.0],
+            "incoming": [-1.1, 0.0, -5.6],
+            "outgoing": [48.0, -4.0, -4.2],
+        },
+        "block": {
+            "hand": "right",
+            "lead": 29,
+            "follow": 57,
+            "point": [3.1, 0.4, 1.1],
+            "home": [3.6, 0.0],
+            "incoming": [11.0, 0.0, -3.0],
+            "outgoing": [-12.0, 4.0, 14.0],
+        },
+    }
+    decision = dict(
+        shot="run",
+        side=0,
+        impact=1.7,
+        free=3.27,
+        predicted=[-4.57, 0.95, 2.33, -1.4, 1.1, -5.0],
+        nominal_request=[46.0, -3.0, -4.1],
+        requested=[47.0, -5.0, -4.08],
+        aim=dict(receiver="block", flight=0.45),
+    )
+    row = dict(seed=104, nets=0, stable=False, decisions=[decision], cycles=[])
+    metadata = {k: describe(d) for k, d in docs.items()}
+    seed, x, y = next(examples(row, metadata))
+    decision.update(state=[1.0e5] * 6, requested=[9.0e9] * 3)
+    _, changed, strong = next(examples(dict(row, nets=6, stable=True), metadata))
+    np.testing.assert_array_equal(x, changed)
+    np.testing.assert_allclose(
+        x,
+        features(
+            metadata["run"],
+            np.array([metadata["block"]]),
+            decision["predicted"],
+            [decision["nominal_request"]],
+            [0.45],
+            0.0,
+        )[0],
+    )
+    assert seed == 104 and strong.sum() > y.sum()
+
+
+def test_placement_training_counts_missed_targets_and_skips_unplanned_shots():
+    from supermimic.badminton.g1_cycle_sequence import examples
+
+    assert not list(examples({"decisions": [dict(shot=None, side=0)]}, {}))
+
+
+def test_batched_steps_consume_time_and_have_no_initial_teleport():
+    import torch
+
+    from supermimic.badminton.g1_cycle_footwork import Approach, shortlist
+    from supermimic.badminton.g1_cycle_route import Step
+
+    times = torch.arange(121, dtype=torch.float32)
+    flights = torch.zeros(2, 121, 6)
+    flights[:, :, 0] = 1.4 - 0.055 * times
+    flights[:, :, 1] = 0.60
+    flights[:, :, 2] = 1.7
+    flights[:, :, 3] = -5.5
+    origin = torch.tensor([[-3.0, 0.0]])
+    goals = torch.tensor([[-3.0, 0.0, 1.7]])
+    stance = origin.expand(2, -1)
+    shifts = torch.tensor([[0.0, 0.0], [0.0, 0.6]])
+    ticks = torch.tensor([0, 25])
+    k, j, stamp, gap, cost = shortlist(
+        flights, stance, goals, origin, torch.tensor([54]), origin, shifts, ticks, 58, 8, 0.27, 2
+    )
+    assert j[:, 0].tolist() == [1, 1] and stamp[:, 0].tolist() == [88, 88]
+    assert gap[:, 0].max().item() < 0.001 and torch.isinf(cost[:, 1]).all()
+    blocked = shortlist(
+        flights, stance, goals, origin, torch.tensor([62]), origin, shifts, ticks, 58, 8, 0.27, 2
+    )
+    assert torch.isinf(blocked[-1]).all()
+    pose = np.zeros((26, 36))
+    pose[:, 3] = 1.0
+    pose[:, 0] = -3.0
+    pose[:, 1] = np.linspace(0.0, 0.6, 26)
+    commands = dict(q=pose, v=np.zeros((26, 35)), ctrl=np.ones((25, 29)), K=np.ones((25, 29, 70)) * 2)
+    step = Step("step", np.array([0.0, 0.6]), commands, np.array([-3.0, 0.0]))
+    guide = Approach([step], origin)
+    guide.assign(torch.tensor([1, 0]), stance)
+    # Reference coordinates are local to the later stroke. Add the
+    # translation once as the PPO course does when building its input.
+    q = torch.zeros(2, 36)
+    q[:, 0] = -3.0
+    x, _ = guide.reference(torch.tensor([-31, -31]), q, None)
+    torch.testing.assert_close(x[:, :2] + guide.shift, stance)
+    x, v = guide.reference(torch.tensor([-10, -10]), q, torch.zeros(2, 35))
+    torch.testing.assert_close(x[:, 1] + guide.shift[:, 1], torch.tensor([0.36, 0.0]))
+    u, K = guide.control(torch.tensor([-10, -10]), torch.zeros(2, 29), torch.zeros(2, 29, 70))
+    assert u[0].min() == 1.0 and K[0].min() == 2.0 and u[1].max() == 0
+    x, _ = guide.reference(torch.tensor([0, 0]), q, None)
+    torch.testing.assert_close(x, q)
+    assert (q[:, 1] == 0.0).all()
+
+
+def test_gpu_placement_features_match_court_during_a_step():
+    from types import SimpleNamespace
+
+    import torch
+
+    from supermimic.badminton.g1_cycle_footwork import route_features
+    from supermimic.badminton.g1_cycle_picker import decide
+
+    rng = np.random.default_rng(433718)
+    meta = rng.normal(size=(2, 14))
+    centres = rng.normal(size=(3, 3))
+    flights = rng.normal(size=(3, 6))
+    steps = [None, SimpleNamespace(offset=np.array([0.21, -0.12]), ticks=45)]
+    origin = SimpleNamespace(points=rng.normal(size=(2, 3)))
+    ii = np.array([0, 1, 0])
+    jj = np.array([1, 0, 0])
+    expected = decide(meta, origin, ii, jj, flights, centres, steps, None)
+    actual = route_features(
+        torch.tensor(meta[ii]),
+        torch.tensor(centres),
+        torch.tensor(flights),
+        torch.tensor([[0.21, -0.12], [0.0, 0.0], [0.0, 0.0]], dtype=torch.double),
+        torch.tensor([45, 0, 0]),
+        torch.tensor(origin.points[ii]),
+    )
+    np.testing.assert_allclose(actual.numpy(), expected, atol=1e-7)
+
+
+def test_single_episode_loads_only_selected_student_outputs_and_preserves_live_state(monkeypatch):
+    from supermimic.badminton import g1_cycle_native as native
+
+    calls = []
+
+    def generate(net, doc, model, data):
+        data.qpos[0] = -1000.0
+        calls.append(doc["lead"])
+        return {"index": doc["lead"]}
+
+    monkeypatch.setattr(native, "synthesize", generate)
+    motor = native.Motor(None, {str(i): dict(goal(), lead=i) for i in range(3)}, "left", lazy=True)
+    motor.d.qpos[0] = 3.5
+    assert len(motor.book) == 3
+    assert not calls
+    assert motor.book[np.int64(2)]["index"] == 2
+    assert motor.book[2] is motor.book[-1]
+    assert calls == [2]
+    assert [r["index"] for r in motor.book] == [0, 1, 2]
+    assert calls == [2, 0, 1]
+    assert motor.d.qpos[0] == 3.5
+    with pytest.raises(IndexError):
+        _ = motor.book[-4]
+
+
+def test_future_measurements_only_delay_uncommitted_strokes():
+    from supermimic.badminton.g1_cycle_sensor import Sensor
+
+    with pytest.raises(ValueError):
+        Sensor(refresh=81)
+    camera = Sensor(refresh=27)
+    assert camera.reconsider(9, 21, 10) == 9
+    assert camera.reconsider(9, 21, 4) == 15
+    assert camera.reconsider(9, 112, 56) == 36
+    assert camera.reconsider(343, None) == 370
+    assert Sensor().reconsider(343, None) == 343
+    assert Sensor().reconsider(41, 172) == 41
+
+
+def test_route_actor_rejects_invalid_actions_and_matches_court_cost_before_learning():
+    from supermimic.badminton.g1_cycle_options import RoutePPO, encode, safe_logits
+
+    prior = torch.tensor([[0.01, -0.21, float("inf")], [float("inf")] * 3])
+    x = torch.randn(2, 3, 38)
+    members = torch.rand(5, 2, 3, 5)
+    scaled = encode(x, members, torch.zeros(38), torch.ones(38))
+    assert scaled.shape == (2, 3, 48)
+    assert torch.isfinite(scaled).all()
+    actor = RoutePPO("cpu")
+    index, stash = actor.select(scaled, prior, False)
+    assert stash is None and index[0] == 1
+    logits = safe_logits(-prior, prior)
+    assert logits[0].softmax(0)[2] == 0
+    assert torch.isfinite(logits.log_softmax(1)).all()
+    _, stash = actor.select(scaled, prior, True)
+    assert not stash[-1].requires_grad
+    stats = actor.update([actor.finish(stash, torch.tensor([True, False]), torch.tensor([0.6, 0.0]))])
+    assert stats["selected"] == 1 and np.isfinite(stats["loss"])
+
+
+def test_route_head_learns_from_executed_choices_and_reloads_exactly():
+    from supermimic.badminton.g1_cycle_options import RoutePPO
+
+    torch.manual_seed(372)
+    x = torch.zeros(512, 2, 48)
+    x[:, 1, 7] = 2.0
+    cost = torch.zeros(512, 2)
+    net = RoutePPO("cpu")
+    assert (net.select(x, cost, False)[0] == 0).all()
+    for _ in range(3):
+        ids, saved = net.select(x, cost, True)
+        net.update([net.finish(saved, torch.ones_like(ids, dtype=torch.bool), ids.float() * 2 - 1)])
+    assert (net.select(x, cost, False)[0] == 1).all()
+    fresh = RoutePPO("cpu", state=net.state())
+    assert (fresh.select(x, cost, False)[0] == 1).all()
+    assert torch.equal(net.model(x)[0], fresh.model(x)[0])
+
+
+def test_router_cannot_get_a_jump_bonus_on_fall_or_missed_return():
+    from supermimic.badminton.g1_cycle_options import credit
+
+    hit = torch.tensor([True, False, True, True])
+    legal = torch.tensor([True, False, True, False])
+    finished = torch.tensor([True, True, False, True])
+    fallen = ~finished
+    reward = credit(hit, legal, finished, fallen, torch.ones(4), torch.zeros(4))
+    flat = credit(hit, legal, finished, fallen, torch.zeros(4), torch.zeros(4))
+    assert reward[0] > flat[0] > reward[3] > reward[2]
+    assert torch.equal(reward[1:], flat[1:])
+
+
+def test_training_can_try_attacking_alternatives_without_using_future_outcomes():
+    from supermimic.badminton.g1_cycle_branches import candidates
+
+    cost = np.array([0.0, 0.01, 0.026, 0.30])
+    goals = np.zeros((4, 14))
+    goals[3, [5, 11, 13]] = [2.2, 31.1, -1.8]
+    picks = candidates(cost, goals, 57991, 2, 1)
+    assert picks == [0, 3]
+    all_picks = candidates(cost, goals, 57991, 9, 2)
+    assert len(set(all_picks)) == len(all_picks) == 4
+    assert candidates(cost, goals, 57991, 1, 0) == [0]
+
+
+def test_attack_priority_changes_plan_but_cannot_override_the_safety_screen():
+    from supermimic.badminton.g1_cycle_picker import rank_cost
+
+    p = np.array([[0.9, 0.8, 0.05, 0.01, 0.0], [0.7, 0.55, 0.29, 0.04, 0.0], [1, 0.6, 0.59, 0.4, 0.1]])
+    base = np.array([0.05, 0.12, 0.08])
+    assert rank_cost(p, base, 0.65, floor=0.4).argmin() == 0
+    costs = rank_cost(p, base, 0.65, floor=0.4, jump=2.5)
+    assert costs.argmin() == 1 and np.isinf(costs[-1])
+    with pytest.raises(ValueError):
+        rank_cost(p, base, 0.65, jump=-1.0)
+
+
+def test_lazy_weight_loading_preserves_dtype_and_does_not_draw_new_random_weights(tmp_path):
+    from supermimic.badminton.g1_cycle import Cycle
+
+    model = Cycle(4).double()
+    sample = torch.randn(8, 50, dtype=torch.float64)
+    checkpoint = tmp_path / "policy.pt"
+    torch.save({"version": 1, "width": 4, "model": model.state_dict(), "goals": {"a": goal()}}, checkpoint)
+    rng = torch.random.get_rng_state()
+    loaded, goals = Cycle.load(checkpoint)
+    assert torch.equal(rng, torch.random.get_rng_state())
+    assert not loaded.training and goals["a"] == goal()
+    assert torch.equal(model(sample), loaded(sample))
+
+
+def test_forearm_release_brakes_only_at_risk_axes_without_changing_the_input():
+    from supermimic.badminton.g1_cycle_follow import (
+        ARM,
+        STEPS,
+        arm_candidates,
+        direction,
+    )
+
+    limits = np.tile([-2.0, 2.0], (4, 1))
+    q = np.array([1.91, -1.98, 0.0, 0.5])
+    v = np.array([4.0, -1.0, 0.0, 56.0])
+    d = direction(q, v, limits)
+    np.testing.assert_array_equal(d, [-1.0, 1.0, 0.0, -1.0])
+    u = np.zeros((STEPS, 29))
+    result = arm_candidates("right", np.ones(29), u, d)
+    assert result.shape == (len(ARM), STEPS, 29)
+    np.testing.assert_array_equal(result[0], u)
+    assert (result[:, :, :25] == 0.0).all() and (result[:, :, 27] == 0.0).all()
+    assert result[:, :, 25].min() < 0 and result[:, :, 26].max() > 0
+    assert not u.any() and not result[:, -1].any()
+
+
+def test_forearm_release_penalizes_actual_wrist_limit_violations():
+    from supermimic.badminton.g1_cycle_follow import ARM, STEPS, arm_score
+
+    x = np.zeros((len(ARM), STEPS + 1, 71))
+    limits = np.tile([-2.0, 2.0], (29, 1))
+    values = arm_score(x, limits, "left")
+    assert values[0] == 0 and values.min() == 0
+    x[0, 2, 7 + 20] = -2.14
+    assert arm_score(x, limits, "left")[0] > 1.0
+    assert arm_score(x, limits, "right")[0] == 0
+
+
+def test_fallen_point_is_reproducible_without_a_post_rally_stance(tmp_path):
+    import json
+
+    from supermimic.badminton.g1_cycle_bundle import point_summary
+
+    roll = tmp_path / "play"
+    audit = tmp_path / "play_audit"
+    roll.mkdir()
+    audit.mkdir()
+    np.savez(roll / "pair.npz", q=np.zeros((2, 36)), ball=np.ones((2, 6)))
+    info = dict(contacts=0, net_crossings=0, fault="fall", duration=1.2, cycles=[])
+    report = dict(
+        same_grid=True,
+        max_motor_q_error=0.0,
+        max_ball_error=0.0,
+        fault="fall",
+        during_falls=[True, False],
+        contacts=0,
+        net_crossings=0,
+    )
+    (roll / "metrics.json").write_text(json.dumps(info))
+    (audit / "metrics.json").write_text(json.dumps(report))
+    assert point_summary(roll)["fault"] == "fall"
+    report["max_ball_error"] = 0.001
+    (audit / "metrics.json").write_text(json.dumps(report))
+    with pytest.raises(ValueError):
+        point_summary(roll)
+    info["fault"] = report["fault"] = "ground"
+    report["max_ball_error"] = 0.0
+    (roll / "metrics.json").write_text(json.dumps(info))
+    (audit / "metrics.json").write_text(json.dumps(report))
+    with pytest.raises(ValueError):
+        point_summary(roll)
+
+
+def test_shared_wrist_only_fills_a_missing_control_tick():
+    from supermimic.badminton.g1_cycle_reach import wrist_stages
+    from supermimic.badminton.g1_cycle_wrist import pool_hands
+
+    assert pool_hands({"a_left": [1, 2], "b_left": [3], "c_right": [4]}) == {
+        "@left": [1, 2, 3],
+        "@right": [4],
+    }
+    with pytest.raises(ValueError):
+        pool_hands({"unknown": [0]})
+    standard = SimpleNamespace(keys={"f_left"}, window=4, transfer=True)
+    earlier = SimpleNamespace(keys={"f_left"}, window=6, transfer=True)
+    pooled = SimpleNamespace(keys={"@left"}, window=4, transfer=False)
+    all_stages = [pooled, standard, earlier]
+    assert wrist_stages(all_stages, "other_right", "b_right") == []
+    assert wrist_stages(all_stages, "other_left", "b_left") == [pooled]
+    assert wrist_stages(all_stages, "other_left", "f_left") == [standard, earlier]
+    assert wrist_stages(all_stages, "f_left", "b_left") == [standard, earlier]
+
+
+def test_independent_training_serves_do_not_reuse_seeds():
+    from supermimic.badminton.g1_cycle_coverage import jobs
+
+    cfg = SimpleNamespace(seed=5999, zones=["front", "middle", "deep", "loft"], trials=17)
+    pairs = jobs(cfg)
+    assert set((side, zone) for side, zone, _ in pairs) == {
+        (side, zone) for side in (0, 1) for zone in cfg.zones
+    }
+    assert [seed for _, _, seed in pairs] == list(range(cfg.seed, cfg.seed + cfg.trials))
+
+
+def test_clustered_comparison_keeps_rejections_and_paired_levels():
+    from supermimic.badminton.g1_cycle_evidence import paired
+
+    reference = [
+        dict(seed=s, key="k", level=level, initial_ball=[3.0, 1.0, 0.0])
+        for s in (5, 6)
+        for level in (1.0, 1.6)
+    ]
+    win = dict(
+        chosen="x",
+        contact=True,
+        return_stable=True,
+        bilateral_cycle=True,
+        max_joint_excess_rad=0.05,
+        fall=False,
+    )
+    candidate = [dict(r, **win) if r["level"] == 1.0 else r for r in reversed(reference)]
+    summary = paired(reference, candidate, samples=22)
+    assert (summary["attempts"], summary["seeds"]) == (4, 2)
+    assert summary["metrics"]["cycle_01"]["ci95"] == [0.5, 0.5]
+    with pytest.raises(ValueError):
+        paired(reference, candidate[:-1])
+    with pytest.raises(ValueError):
+        paired(reference, [*candidate[:-1], candidate[0]])
+    with pytest.raises(ValueError):
+        paired(reference, [dict(candidate[0], initial_ball=[3.0, 0.0, 0.0]), *candidate[1:]])
+
+
+def test_both_players_must_land_in_a_stable_match():
+    from supermimic.badminton.g1_cycle_evidence import paired
+
+    cycles = [dict(side=i, bilateral_cycle=True) for i in (0, 1)]
+    a = dict(key="k", seed=0, opening=[1.0, 0.0], nets=12, cycles=cycles, stable=True)
+    result = paired([a], [dict(a, stable=False)], samples=9)
+    assert result["metrics"]["both"]["mean_change"] == -1.0
+    assert result["metrics"]["stable8"]["mean_change"] == -1.0
+
+
+def test_joint_shot_selection_couples_approach_and_reply_without_using_future(monkeypatch):
+    from supermimic.badminton import g1_cycle_match as match
+
+    player = SimpleNamespace(
+        names=["a", "b", "c"],
+        joint_choices=3,
+        continuation_route_gain=0.42,
+        random_target=np.random.default_rng(45),
+    )
+    calls = []
+
+    def fake(p, other, idx, forecast, at, play, settle, reaction):
+        noise = p.random_target.normal()
+        calls.append((idx, noise))
+        return forecast + noise, dict(continuation=(0.2, 0.9, 0.1)[idx])
+
+    monkeypatch.setattr(match, "request", fake)
+    options = [
+        (0.04, 120, k, np.full(3, k), None, cost) for k, cost in [(0, 0.0), (0, 0.01), (1, 0.12), (2, 1.25)]
+    ]
+    chosen, desired, goal, audit = match.choose_request(player, None, options, "pressure", 0.0, 0.1)
+    assert [a[0] for a in calls] == [0, 1]
+    assert calls[0][1] == calls[1][1]
+    assert chosen[2] == 1 and audit["selected_rank"] == 2 and audit["routes_compared"] == 2
+    assert goal["continuation"] == 0.9
+    gen = np.random.default_rng(45)
+    np.testing.assert_array_equal(desired, np.ones(3) + gen.normal())
+    assert player.random_target.normal() == gen.normal()
+
+
+def test_zero_continuation_weight_preserves_intercept_only_policy(monkeypatch):
+    from supermimic.badminton import g1_cycle_match as match
+
+    player = SimpleNamespace(joint_choices=3, continuation_route_gain=0.0)
+    options = [(0.0, 80, 0, np.ones(3), None, 0.0), (0.0, 80, 1, np.zeros(3), None, 0.1)]
+    monkeypatch.setattr(match, "request", lambda p, other, idx, *args: (idx, None))
+    choice, command, _, diagnostics = match.choose_request(player, None, options, "pressure", 0.0, 0.1)
+    assert choice is options[0] and command == 0 and diagnostics == {}
+
+
+def test_interpolation_is_bounded_and_applies_only_to_future_servo_references():
+    from supermimic.badminton.g1_cycle_field import SupportBlend
+
+    def plan(value):
+        q = np.zeros((4, 36))
+        q[:, 3] = 1.0 if not value else -1.0
+        q[:, 2] = 0.72
+        q[:, 8] = value
+        return dict(q=q, ctrl=np.full((3, 29), value), v=np.zeros((4, 35)), K=np.zeros((3, 29, 70)))
+
+    base = plan(0.0)
+    alternate = plan(0.3)
+    p = SimpleNamespace(
+        names=["a", "b", "c"],
+        docs=[goal(), goal(), dict(goal(), lead=6)],
+        points=np.array([[0.0, 0.0, 1.0], [0.16, 0.0, 1.0], [0.18, 0.0, 1.0]]),
+        nom=np.tile(base["q"][0], (8, 1)),
+        speed=np.zeros((8, 35)),
+        K=np.zeros((7, 29, 70)),
+        u=np.zeros((7, 29)),
+        d=SimpleNamespace(qpos=np.ones(36)),
+        step=1,
+        book=[base, alternate, plan(0.25)],
+    )
+    p.nom[:, 0] = 2.0
+    law = dict(
+        a_endpoint=np.array([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 3.0, 0.22]),
+        b_endpoint=np.array([0.16, 0.0, 1.0, 1.0, 0.0, 0.0, 3.0, 0.22]),
+        b_parent="a",
+        c_parent="a",
+    )
+    blend = SupportBlend(law, 0.8)
+    assert blend.apply(p, 0, 2, np.array([-0.3, 0.0, 0.0])) is None
+    name, weight, change = blend.apply(p, 0, 2, np.array([0.20, 0.0, 0.0]))
+    assert name == "b" and weight == pytest.approx(0.4) and change[0] == pytest.approx(0.064)
+    np.testing.assert_array_equal(p.d.qpos, np.ones(36))
+    np.testing.assert_allclose(p.u[:, 0], [0.0, 0.0, 0.12, 0.12, 0.12, 0.0, 0.0])
+    np.testing.assert_allclose(p.nom[:, 3], 1.0)
+    np.testing.assert_allclose(p.nom[:, 0], 2.0)
+    np.testing.assert_allclose(alternate["q"][:, 3], -1.0)
+    with pytest.raises(ValueError):
+        blend.apply(p, 0, 0, np.array([0.1, 0.0, 0.0]))
+
+
+def test_nearby_contact_ticks_only_use_valid_preparation_and_forecast():
+    from supermimic.badminton.g1_cycle_route import arrivals
+
+    grid = np.arange(31, 37)
+    path = np.zeros((6, 6))
+    path[:, 0] = [0, 0.08, 0.16, 0.24, 0.32, 0.4]
+    centres = np.array([[0.24, 0, 0], [0.4, 0, 0], [0.8, 0, 0]])
+    first = np.array([33, 34, 31])
+    ii, jj, d = arrivals(path, grid, centres, first, 0.2, window=3)
+    assert set(zip(ii, jj, strict=True)) == {(0, 2), (0, 3), (0, 4), (0, 5), (1, 3), (1, 4), (1, 5)}
+    assert len(ii) == len(set(zip(ii, jj, strict=True)))
+    np.testing.assert_allclose(d, np.linalg.norm(path[jj, :3] - centres[ii], axis=-1), atol=1.0e-7)
+    for a, b in zip(
+        arrivals(path, grid, centres, first, 0.2),
+        arrivals(path, grid, centres, first, 0.2, window=0),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(a, b)
+    with pytest.raises(ValueError):
+        arrivals(path, grid, centres, first, 0.2, window=-1)
+
+
+def test_guided_branches_keep_nearest_and_policy_and_never_execute_invalid():
+    from supermimic.badminton.g1_cycle_branches import candidates
+
+    cost = np.array([0.1, 0.22, 0.12, 0.33, 0.44])
+    guide = np.array([np.inf, -0.9, 0.5, -0.2, -1.0])
+    goals = np.zeros((5, 14))
+    for seed in range(10):
+        ranks = candidates(cost, goals, seed, 3, guidance=guide)
+        assert ranks[:2] == [4, 0] and len(set(ranks)) == 3 and set(ranks) <= set(range(5))
+        assert candidates(cost, goals, seed, 1, guidance=guide) == [4]
+        assert candidates(cost, goals, seed, 4, guidance=cost)[0] == 0
+        assert candidates(cost, goals, seed, 5, guidance=np.full_like(guide, np.inf))[0] == 0
+    assert candidates(cost[:1], goals[:1], 777, 2, guidance=guide[:1]) == [0]
+
+
+def test_retime_approach_preserves_delivered_impulse_and_recovers_on_original_clock():
+    from supermimic.badminton.g1_cycle_paths import quicker
+
+    n = 142
+    k = 80
+    t = np.arange(n + 1) * 0.01
+    q = np.zeros((n + 1, 36))
+    q[:, 0] = t
+    q[:, 3] = np.cos(0.2 * t)
+    q[:, 6] = np.sin(0.2 * t)
+    v = np.zeros((n + 1, 35))
+    v[:, 0] = 1.0
+    hits = np.zeros((n + 1, 8))
+    hits[k, 0] = 1.0
+    recoil = np.zeros((n, 35))
+    recoil[k, 7] = 0.8
+    source = dict(
+        t=t,
+        q=q,
+        v=v,
+        ctrl=t[:-1, None],
+        K=np.zeros((n, 2, 3)),
+        steps=np.full(n, 20),
+        warm=v,
+        recoil=recoil,
+        hits=hits,
+    )
+    trial = quicker(source, k, 7)
+    np.testing.assert_array_equal(trial["hits"][k - 7], hits[k])
+    np.testing.assert_array_equal(trial["recoil"][k - 7], recoil[k])
+    np.testing.assert_allclose(trial["q"][k - 7 - 10 :], q[k - 10 :])
+    np.testing.assert_allclose(trial["v"][k - 7 - 10 :], v[k - 10 :])
+    np.testing.assert_allclose(trial["ctrl"][k - 7 - 10 :], t[k - 10 : -1, None])
+    np.testing.assert_allclose(np.linalg.norm(trial["q"][:, 3:7], axis=1), 1.0)
+    np.testing.assert_allclose(trial["t"], t[:-7])
+    assert trial["v"][:, 0].max() > 1.05
+    assert len(trial["K"]) == n - 7 and len(trial["warm"]) == n - 6
+    assert np.count_nonzero(trial["recoil"]) == 1 and np.count_nonzero(trial["hits"]) == 1
+    assert source["q"].shape == q.shape
+    with pytest.raises(ValueError):
+        quicker(source, k, 79)
+
+    from supermimic.badminton.g1_cycle_paths import retime_run
+
+    longer = retime_run(source, k, 5)
+    np.testing.assert_allclose(longer["t"], np.arange(n + 6) * 0.01)
+    np.testing.assert_array_equal(longer["steps"], np.full(n + 5, 20))
+    np.testing.assert_array_equal(longer["hits"][k + 5 :], hits[k:])
+    np.testing.assert_array_equal(longer["recoil"][k + 5 :], recoil[k:])
+    np.testing.assert_allclose(longer["q"][k + 5 - 10 :], q[k - 10 :])
+    np.testing.assert_allclose(longer["ctrl"][k + 5 - 10 :], t[k - 10 : -1, None])
+    assert np.count_nonzero(longer["recoil"]) == np.count_nonzero(longer["hits"]) == 1
+    assert longer["v"][:, 0].min() < 0.95 and np.all(np.diff(longer["q"][:, 0]) > 0.0)
+    with pytest.raises(ValueError):
+        retime_run(source, k, 0)
+    with pytest.raises(ValueError):
+        quicker(source, k, -5)
+
+
+def test_only_train_actions_after_the_swing_and_leave_other_keys_untouched():
+    from supermimic.badminton.g1_cycle_rl import Landing, gated_command
+
+    strike = torch.tensor([4, 20, 10, 4])
+    active = torch.tensor([True, True, True, False])
+    learned = torch.ones(4, 29)
+    frozen = torch.full((4, 29), -0.2)
+    applied, mask = gated_command(16, strike, 9, frozen, learned, active)
+    assert mask.tolist() == [True, False, False, False]
+    torch.testing.assert_close(applied[0], learned[0])
+    torch.testing.assert_close(applied[1:3], frozen[1:3])
+    torch.testing.assert_close(applied[3], learned[3])
+    assert Landing.due("ret62_left", 109, 100, 9, {"ret62_left"})
+    assert not Landing.due("ret62_left", 108, 100, 9, {"ret62_left"})
+    assert not Landing.due("get71_left", 149, 100, 9, {"ret62_left"})
+
+
+def test_landing_checkpoint_requires_same_policy_timing_and_a_frozen_prefix(tmp_path):
+    from supermimic.badminton.g1_cycle_rl import Actor, Landing
+
+    cfg = dict(
+        width=195,
+        hidden=32,
+        std=0.12,
+        repeat=4,
+        strength=1.28,
+        keys=["left"],
+        landing_lag=9,
+        frozen_prefix="base.pt",
+    )
+    net = Actor(195, 32, 0.12)
+    path = tmp_path / "suffix.pt"
+    torch.save(dict(config=cfg, actor=net.state_dict()), path)
+    with pytest.raises(ValueError):
+        Landing(path, 4, 1.0)
+    with pytest.raises(ValueError):
+        Landing(path, 2, 1.28)
+    obj = Landing(path, 4, 1.28)
+    inp = torch.randn(195)
+    torch.testing.assert_close(obj.policy.actor(inp), net.actor(inp))
+    assert obj.keys == {"left"} and obj.lag == 9
+    cfg.update(frozen_prefix=None)
+    torch.save(dict(config=cfg, actor=net.state_dict()), path)
+    with pytest.raises(ValueError):
+        Landing(path, 4, 1.28)
+
+
+def test_longer_rally_must_preserve_initial_state_and_every_earlier_return():
+    from supermimic.badminton.g1_cycle_long import verify
+
+    old = dict(
+        key="a",
+        seed=1,
+        opening=[1, 2, 3],
+        stances=[[2, 1]],
+        fault="end",
+        contacts=1,
+        nets=1,
+        velocities=[[12, -1, 8]],
+        duration=2.0,
+        decisions=[dict(side=0, shot="one", impact=0.8)],
+    )
+    new = dict(
+        old,
+        fault="ground",
+        duration=3.0,
+        velocities=old["velocities"] + [[6, 2, 0]],
+        contacts=2,
+        nets=2,
+        decisions=old["decisions"] + [dict(side=1, shot="two", impact=2.3)],
+    )
+    verify(old, new)
+    for other in (
+        dict(new, velocities=[[11, -1, 8], [6, 2, 0]]),
+        dict(new, duration=1.9),
+        dict(new, seed=2),
+        dict(new, opening=[2, 2, 3]),
+        dict(new, decisions=[]),
+        dict(new, nets=0),
+    ):
+        with pytest.raises(ValueError):
+            verify(old, other)
+    with pytest.raises(ValueError):
+        verify(dict(old, fault="ground"), new)
+
+
+def test_dont_count_a_timed_stop_as_completed_or_missing_serve_as_success():
+    from supermimic.badminton.g1_cycle_evidence import paired
+
+    jumps = [dict(side=i, bilateral_cycle=True) for i in (0, 1)]
+    row = dict(
+        seed=22,
+        key="receive",
+        opening=[2.0, 0.0, 2.4, -4.0, 0.0, 9.0],
+        nets=22,
+        stable=True,
+        cycles=jumps,
+        fault="end",
+    )
+    old = [row, dict(row, seed=23, nets=0, cycles=[], fault="ground")]
+    new = [dict(row, nets=24, fault="ground"), dict(row, seed=23, nets=12, stable=False, fault="fall")]
+    metrics = paired(old, new, samples=16)["metrics"]
+    assert metrics["timeout"]["reference"] == 1
+    assert metrics["stable8"]["reference"] == 1
+    assert metrics["finished8"]["reference"] == 0 and metrics["finished8"]["candidate"] == 1
+    assert metrics["finished20"]["candidate"] == 1
+    assert metrics["finished_both"]["reference"] == 0 and metrics["finished_both"]["candidate"] == 1
+    assert metrics["unreturned"]["reference"] == 1
+
+
+def test_joint_brake_predicts_outward_overshoot_without_editing_state_or_weakening_stronger_braking():
+    from supermimic.badminton.g1_cycle_brake import JointBrake
+
+    low, high = np.full(6, -1.0), np.ones(6)
+    q = np.array([0.96, -0.96, 0.96, 0.1, 1.14, 0.995])
+    v = np.array([21.0, -21.0, -3.0, 20.0, -10.0, 22.0])
+    u = np.array([3.0, -3.0, 2.0, 4.0, -2.0, -8.0])
+    original = np.stack([q, v, u])
+    damper = JointBrake(low, high, np.ones(6) * 0.02, np.ones(6) * 1.5, 0.7, 0.009)
+    updated = damper(q, v, u)
+    assert updated[0] < q[0] + 0.02 * v[0]
+    assert updated[0] == -updated[1]
+    np.testing.assert_array_equal(updated[2:], u[2:])
+    np.testing.assert_array_equal(np.stack([q, v, u]), original)
+
+
+def test_joint_brake_disabled_passthrough_and_limits():
+    from supermimic.badminton.g1_cycle_brake import JointBrake
+
+    m = np.ones(3)
+    d = JointBrake(-m, m, m, m, 0.0, 0.009)
+    np.testing.assert_array_equal(d(m, m * 12, m * 3), m * 3)
+    for gain, lead in [(-0.2, 0.01), (1.1, 0.01), (0.6, 0.023), (0.2, 0.0)]:
+        with pytest.raises(ValueError):
+            JointBrake(-m, m, m, m, gain, lead)
+
+
+def test_transition_credit_stops_at_a_time_limit_and_keeps_a_failed_attempt():
+    from supermimic.badminton.g1_cycle_transition import examples
+
+    meta = {"one": np.arange(12) + 1.0, "two": np.arange(12) + 1.0}
+    event = dict(
+        shot="one",
+        side=0,
+        decision_s=0.1,
+        impact=1.2,
+        start=0.5,
+        free=1.7,
+        predicted=[1, 2, 3, 4, 5, 6],
+        gap=0.1,
+        requested=[6.0, 0.0, 4.0],
+    )
+    second = dict(event, shot="two", side=1, decision_s=1.29, impact=2.4, start=1.7, free=2.9)
+    miss = dict(event, side=0, decision_s=2.47, start=2.8, impact=3.4, free=3.9)
+    hit = dict(planned=True, stable=True, legal=True, bilateral_cycle=True)
+    r = dict(seed=7, decisions=[event, second, miss], cycles=[hit, hit], nets=2, stable=False, fault="fall")
+    rows = list(examples(r, meta))
+    assert [r[0] for r in rows] == [7, 7, 7]
+    assert rows[0][2].tolist() == [1.0, 1.0, 1.0, 1.0, 0.0, 0.0]
+    assert rows[2][2].tolist() == [0.0, 0.0, 0.0, 0.0, 1.0, 1.0]
+    earlier = list(examples(dict(r, fault="end"), meta))
+    assert len(earlier) == 1
+    assert np.array_equal(earlier[0][1], rows[0][1])
+
+
+def test_transition_features_exclude_unseen_flight_and_post_action_measurements():
+    from supermimic.badminton.g1_cycle_transition import encode
+
+    meta = {"one": np.arange(12) + 1.0, "two": np.arange(12) + 1.0}
+    event = dict(
+        shot="one",
+        decision_s=0.1,
+        impact=1.2,
+        start=0.5,
+        approach=0.2,
+        free=1.7,
+        predicted=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        gap=0.1,
+        requested=[6.0, 0.0, 4.0],
+    )
+    x = encode(event, None, None, meta)
+    extra = dict(event, state=[222.0] * 6, hit=1.0, outgoing=[30.0, 1.0, 0.5], free=1e3)
+    assert np.array_equal(x, encode(extra, None, None, meta))
+    assert not np.array_equal(x, encode(dict(event, gap=0.15), None, None, meta))
+    assert not np.array_equal(x, encode(event, None, dict(event, shot="two"), meta))
+
+
+def test_variety_prior_counts_visited_xyz_not_aliases_or_hidden_positions():
+    from supermimic.badminton.g1_cycle_diversity import repetition
+
+    history = [np.array([3.0, 0.5, 1.6, 1.0, 2.0, 3.0])]
+    options = np.array([[3.0, 0.5, 1.6], [3.0, 0.5, 1.6], [5.0, -2.0, 1.6], [3.0, 0.5, 2.5]])
+    base = repetition(options, [])
+    assert np.array_equal(base, np.zeros(4))
+    score = repetition(options, history)
+    assert score[0] == score[1] > score[3] > score[2] >= 0.0
+    assert repetition(options, history * 3)[0] > score[0]
+    assert np.array_equal(repetition(options, history * 40), repetition(options, history * 9))
+    assert np.array_equal(repetition(options, [np.r_[history[0][:3], -9.0, 50.0, 9.0]]), score)
+
+
+def test_diversity_uses_actual_launches_and_keeps_short_unsuccessful_rallies():
+    from supermimic.badminton.g1_cycle_diversity import metrics
+
+    c = dict(
+        side=0,
+        planned=True,
+        shot="long_a",
+        approach_m=1.0,
+        root_at_launch=[3.0, 0.8, 0.87],
+        legal=True,
+        bilateral_cycle=True,
+    )
+    q = dict(c, side=1, shot="wide_b", root_at_launch=[-3.0, -0.4, 0.85])
+    t = dict(c, shot="tiny", approach_m=0.3, root_at_launch=[4.0, -1.1, 0.7])
+    row = dict(stable=True, nets=9, fault="ground", cycles=[c, q, c, q, c, q, t, q, c])
+    assert metrics(row)["large"] == 8
+    assert metrics(row)["both_wide"] == 0
+    t["approach_m"] = 1.5
+    assert metrics(row)["both_wide"] == 0
+    row["cycles"][1] = dict(q, root_at_launch=[-2.0, 1.0, 0.7])
+    assert metrics(row)["both_wide"] == 1
+    assert metrics(dict(row, fault="end"))["both_wide"] == 0
+    assert metrics(dict(row, cycles=[], nets=0))["large"] == 0
+
+
+def test_duel_scores_legal_ground_net_out_and_fall_and_no_winner_on_timeout():
+    from supermimic.badminton.g1_cycle_duel import adjudicate
+
+    q = np.zeros((2, 36))
+    q[:, 2] = 0.76
+    row = dict(fault="ground", hits=[dict(side=0)], net_crossings=1)
+    assert adjudicate(row, q, [6.70, 2.59, 0.012], 1) == (0, "inside")
+    assert adjudicate(row, q, [0.1, 2.61, 0.012], 1) == (1, "outside")
+    assert adjudicate(dict(row, net_crossings=0), q, [2.0, 1.0, 0.012], 1)[0] == 1
+    assert adjudicate(dict(row, fault="double_hit"), q, [1.0, 0.0, 2.0], 1)[0] == 1
+    assert adjudicate(dict(row, fault="net"), q, [0.0, 1.0, 0.7], 1)[0] == 1
+    assert adjudicate(dict(row, fault="end"), q, [2.0, 1.0, 2.0], 1)[0] is None
+    assert adjudicate(dict(row, hits=[], net_crossings=0), q, [2.5, -1.0, 0.012], 1) == (0, "feed_miss")
+    assert adjudicate(dict(row, hits=[], net_crossings=0), q, [7.0, -1.0, 0.012], 1)[0] is None
+    q[1, 2] = 0.12
+    assert adjudicate(dict(row, fault="fall"), q, [2.0, 1.0, 2.0], 1) == (0, "fall")
+
+
+def test_duel_candidate_prediction_and_side_symmetry_use_only_a_requested_velocity():
+    from supermimic.badminton.g1_cycle_duel import project
+    from supermimic.badminton.g1_rally import Air
+    from supermimic.badminton.video_flight import DRAG
+
+    starts = np.array([[-4.7, 0.3, 2.5], [-2.9, -0.7, 1.1]])
+    speed = np.array([[42.0, -4.4, -2.1], [10.2, 0.9, 12.2]])
+    result = project(starts, speed, DRAG)
+    for i in range(2):
+        flight = Air(0.0, starts[i], speed[i])
+        end, why = flight.fault()
+        assert why == "ground"
+        np.testing.assert_allclose(result[i, :2], flight.state(end)[:2], atol=0.035)
+        assert abs(result[i, 2] - end) < 0.008
+        assert abs(result[i, 3] - flight.state(flight.net())[2]) < 0.02
+    reflected = project(starts * [-1.0, 1.0, 1.0], speed * [-1.0, 1.0, 1.0], DRAG)
+    np.testing.assert_allclose(reflected, result * [-1.0, 1.0, 1.0, 1.0])
+
+
+def test_duel_credit_is_side_specific_and_a_terminal_failure_counts():
+    from supermimic.badminton.g1_cycle_duel import credit
+
+    row = dict(
+        winner=1,
+        fault="ground",
+        nets=1,
+        side_ok=[False, True],
+        cycles=[dict(legal=True, stable=False, bilateral_cycle=False, approach_m=0.35)],
+        decisions=[dict(side=1, shot="a"), dict(side=0, shot="b")],
+    )
+    values = credit(row, win=1.5)
+    assert values[0] > 1.5 and values[1] < -1.5
+    longer = dict(
+        row,
+        cycles=row["cycles"] + [dict(legal=True, stable=True, bilateral_cycle=True, approach_m=1.3)],
+        winner=0,
+        nets=2,
+        side_ok=[True, True],
+    )
+    assert credit(longer, win=1.5)[1] > values[0]
+
+
+def test_duel_offers_have_no_input_from_opponents_plans_and_scatter_is_not_a_ball_command():
+    from supermimic.badminton.g1_cycle_duel import DIRECTIONS, WIDTH, Duel, DuelNet
+    from supermimic.badminton.video_flight import DRAG
+
+    p = SimpleNamespace(
+        hand="left",
+        d=SimpleNamespace(qpos=np.array([-3.8, 0.15, 0.74])),
+        docs=[
+            dict(
+                lead=110, follow=72, point=[-4.9, -0.92, 2.45], home=[-3.65, -0.5], outgoing=[42.0, 2.0, -2.0]
+            )
+        ],
+        step=8,
+    )
+    choices = [(0.18, 172, 0, np.array([-4.84, -1.0, 2.42, -2.0, 2.0, -4.0]), None, -0.5)]
+    pos = np.array([3.5, 0.1])
+    player = Duel(DuelNet(), routes=3, collect=True)
+    player.reset(82)
+    picked, command, aim, audit = player.choose(p, pos, choices, DRAG)
+    assert picked is choices[0]
+    assert command.shape == (3,) and "receiver" not in aim
+    assert audit["duel_alternatives"] == len(DIRECTIONS)
+    batch = player.rollout[0]
+    assert batch["state"].shape == (len(DIRECTIONS), WIDTH)
+    assert np.isfinite(batch["state"]).all()
+    assert abs(batch["logp"] - torch.tensor(batch["prior"]).log_softmax(0)[batch["choice"]].item()) < 1.0e-5
+    player.reset(82)
+    assert len(player.rollout) == 0
+    np.testing.assert_allclose(command, player.choose(p, pos, choices, DRAG)[1])
+
+
+def test_arena_ppo_checks_behavior_probabilities_and_masks_padded_actions():
+    from supermimic.badminton.g1_cycle_arena import pack, update
+    from supermimic.badminton.g1_cycle_duel import WIDTH, DuelNet
+
+    torch.manual_seed(762)
+    net = DuelNet()
+    samples = []
+    for j in range(36):
+        c = 3 if j % 2 else 5
+        x = torch.randn(c, WIDTH)
+        prior = torch.randn(c)
+        choice = j % c
+        with torch.no_grad():
+            vals, value = net(x, prior)
+        samples.append(
+            dict(
+                state=x.numpy(),
+                prior=prior.numpy(),
+                choice=choice,
+                logp=vals.log_softmax(0)[choice].item(),
+                value=value.item(),
+                target=np.float64(j % 4),
+            )
+        )
+    batch = pack(samples)
+    opt = torch.optim.AdamW(net.parameters(), lr=0.00086)
+    before = net.actor[-1].weight.clone()
+    report = update(net, opt, batch, epochs=4)
+    assert report["count"] == 36 and np.isfinite(report["kl"])
+    assert not torch.equal(before, net.actor[-1].weight)
+    samples[2]["logp"] -= 0.2
+    with pytest.raises(ValueError, match="behavior"):
+        update(net, opt, pack(samples), epochs=1)
+    samples[3]["choice"] = 3
+    with pytest.raises(ValueError, match="action"):
+        pack(samples)
+
+
+def test_duel_side_swap_does_not_credit_easy_feeds_or_expired_games_as_decisive():
+    from supermimic.badminton.g1_cycle_contest import compare
+
+    def make(k, w):
+        return dict(
+            key="get",
+            seed=k,
+            winner=w,
+            decision="inside" if w is not None else "end",
+            opening=[3.0, 0.2, 1.5, -16.0, 1.0, 8.0],
+            stances=None,
+            side_ok=[True, True],
+            cycles=[],
+            nets=1,
+        )
+
+    near = [make(5, 0), make(10, 0), make(11, None)]
+    far = [make(5, 0), make(10, 1), make(11, None)]
+    result = compare(near, far, draws=12)
+    assert result["pairs"] == 3 and result["timeouts"] == 2
+    assert result["wins"] == [3, 1]
+    assert result["sweeps"] == [1, 0]
+    assert result["split"] == 1
+    assert result["games"] == 6
+    with pytest.raises(ValueError):
+        compare(near, far[1:], draws=12)
+    with pytest.raises(ValueError):
+        compare(near, far[:-1] + [dict(far[-1], opening=[2.0] * 6)], draws=12)
+
+
+def test_wrist_ranges_are_on_racket_side_and_end_at_contact():
+    from supermimic.badminton.g1_cycle_measure import wrist_range
+
+    q = np.zeros((5, 36))
+    t = np.arange(5) * 0.1
+    q[:, 7 + 19] = [0.0, 1.2, 0.3, 0.9, 1.7]
+    q[:, 7 + 27] = [-1.0, 1.0, -0.3, 0.2, 0.4]
+    left = wrist_range(t, q, 0.301, "left", 0.2)
+    right = wrist_range(t, q, 0.301, "right", 0.2)
+    np.testing.assert_allclose(left, [0.6, 0.0, 0.0])
+    np.testing.assert_allclose(right, [0.0, 0.5, 0.0])
+    with pytest.raises(ValueError):
+        wrist_range(t, q, 0.3, "unknown", 0.2)
+
+
+def test_checked_strokes_require_a_landing_after_the_same_contact_and_the_same_grid():
+    from supermimic.badminton.g1_cycle_measure import check
+
+    info = {"hits": [dict(side=0, time=1.0)], "cycles": [dict(side=0, time=1.0, bilateral_cycle=True)]}
+    obj = dict(
+        same_grid=True,
+        max_ball_error=0.0,
+        max_motor_q_error=0.0,
+        recovery_error=0.0,
+        strokes=[dict(side=0, time=1.0, jump=dict(takeoff_s=0.8, landing_s=1.1))],
+    )
+    check(info, obj)
+    for bad in [
+        dict(obj, same_grid=False),
+        dict(obj, strokes=[]),
+        dict(obj, max_ball_error=0.01),
+        dict(obj, strokes=[dict(side=0, time=1.0, jump=dict(takeoff_s=0.9, landing_s=0.99))]),
+    ]:
+        with pytest.raises(ValueError):
+            check(info, bad)
+
+
+def test_access_report_keeps_timing_separate_from_spatial_gaps_and_filtering():
+    from supermimic.badminton.g1_cycle_access import classify
+
+    path = np.c_[np.arange(5), np.zeros((5, 5))]
+    centre = np.array([[2.1, 0.0, 0.0]])
+    assert classify(path, centre, np.array([2]), 0.3) == "risk_filter"
+    assert classify(path, centre, np.array([14]), 0.3) == "short_12"
+    assert classify(path, centre, np.array([15]), 0.3) == "short_more"
+    assert classify(path, centre + 1.0, np.array([2]), 0.3) == "coverage"
+    assert classify(path[:0], centre, np.array([0]), 0.3) == "no_time"
+    assert classify(path, centre[:0], np.empty(0, int), 0.3) == "coverage"
+
+
+def test_access_matches_reported_measurement_under_delayed_sensor_and_rejects_changed_data():
+    from supermimic.badminton.g1_cycle_access import observation
+    from supermimic.badminton.g1_cycle_sensor import Sensor
+    from supermimic.badminton.g1_rally import Air
+
+    sensor = Sensor(0.002, 2, 1, 0.0, 0.012, 8)
+    ball = np.array([2.0, 0.1, 1.4, -9.0, 1.2, 6.0])
+    air = Air(0.0, ball[:3], ball[3:], drag=0.213)
+    history = sensor.start(614)
+    for k, p in enumerate(air.state(np.arange(12) * 0.01)):
+        state = history.read(k, p[:3])
+    row = dict(initial_ball=ball, seed=614, physical_drag=0.213, samples=history.n, estimated_state=state)
+    tick, drag = observation(row, sensor, 7)
+    assert tick == 11 and np.isclose(drag, history.drag)
+    with pytest.raises(ValueError, match="sensor"):
+        observation(dict(row, estimated_state=state + 0.01), sensor, 7)
+
+
+def test_grouped_opening_training_controls_for_the_same_start_only():
+    from supermimic.badminton.g1_cycle_arena import games, group_advantages
+    from supermimic.badminton.g1_cycle_duel import Duel
+
+    items = list(games(8, 684, 1.65, 4))
+    assert len(items) == 8 and len(set(items)) == 8
+    assert len({s[:-1] for s in items[:4]}) == 1
+    assert [s[-1] for s in items[:4]] == [0, 1, 2, 3]
+    assert items[0][1] + 1 == items[4][1]
+    with pytest.raises(ValueError):
+        list(games(7, 684, 1.65, 4))
+    sampler = Duel(None, collect=True)
+
+    def draw(i):
+        sampler.replica = i
+        sampler.reset(5321)
+        return sampler.random.uniform()
+
+    assert draw(0) == np.random.default_rng(5321).uniform()
+    assert draw(1) != draw(0) and draw(1) == draw(1)
+    point = dict(seed=5, opening=True, side=0, state=np.zeros((2, 40)), prior=np.zeros(2), value=0.25)
+    batch = [dict(point, replica=i, target=t) for i, t in enumerate([3.0, 2.0, 1.0])]
+    late = dict(batch[-1], opening=False, target=2.25)
+    adv, n = group_advantages(batch + [late])
+    assert n == 1
+    np.testing.assert_allclose(adv.numpy(), [1.5, 0.0, -1.5, 2.0])
+    assert batch[1]["target"] == 2.0
+    with pytest.raises(ValueError, match="Repeated"):
+        group_advantages(batch + [batch[-1]])
+    with pytest.raises(ValueError, match="Inconsistent"):
+        group_advantages([batch[0], dict(batch[1], side=1)])
+
+
+def test_competition_summary_keeps_timeouts_and_a_winner_of_zero():
+    from supermimic.badminton.g1_cycle_bundle import batch_summary
+
+    row = dict(cycles=[], stable=True, nets=1)
+    got = batch_summary(dict(matches=[dict(row, winner=s) for s in (0, 1, 0, None)]))
+    assert got["wins"] == [2, 1] and got["undecided"] == 1 and got["count"] == 4
+    assert "wins" not in batch_summary(dict(matches=[row]))
+    with pytest.raises(ValueError):
+        batch_summary(dict(matches=[dict(row, winner=-1)]))
+
+
+def test_rally_credit_needs_a_legal_opposite_reply_and_never_replaces_the_point():
+    from supermimic.badminton.g1_cycle_duel import credit
+
+    def row(side=1, legal=True):
+        hit = dict(side=0, legal=True, bilateral_cycle=False, stable=True, approach_m=1.0)
+        return dict(
+            decisions=[dict(side=0, shot="left"), dict(side=side, shot="next")],
+            cycles=[hit, dict(hit, side=side, legal=legal, bilateral_cycle=True)],
+            winner=1,
+            side_ok=[True, True],
+        )
+
+    for a in (row(0), row(1, False)):
+        assert credit(a, reply=1.0) == credit(a)
+    a = row()
+    assert credit(a, reply=2.0)[0] == pytest.approx(credit(a)[0] + 2.7)
+    assert credit(a, reply=2.0)[1] == credit(a)[1]
+    assert credit(a, reply=2.0)[0] < credit(dict(a, winner=0), reply=2.0)[0]
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_partner_aim_does_not_read_teachers_and_decodes_a_physical_request(side):
+    from supermimic.badminton.g1_cycle_partner import (
+        Partner,
+        axes,
+        cluster,
+        encode,
+        intended_position,
+    )
+    from supermimic.badminton.video_flight import shoot
+
+    pose = np.array([(1.0 - 2 * side) * 3.8, -0.34, -0.056])
+    y = np.array([0.19, 0.21, 1.2, 1.14])
+    target = intended_position(side, pose, y)
+    np.testing.assert_allclose(axes(side, pose[2]) @ (target[:2] - pose[:2]), y[:2])
+    data = np.vstack([y, y, y + 1.0, y + 1.0])
+    centroids = cluster(data, 4, np.random.default_rng(43))
+    assert len(centroids) == 2
+    np.testing.assert_allclose(centroids.mean(0), y + 0.5)
+    forecast = np.array([(2 * side - 1.0) * 4.2, 0.18, 1.9, 1.0, 0.0, -2.0])
+    v = shoot(target - forecast[:3], y[3], steps=32)
+    doc = dict(goal(), outgoing=v)
+    p = Partner.__new__(Partner)
+    p.limit = 2
+    p.predict = lambda x: (np.array([[0.6, 0.4]]), np.array([[y * [1, 1, 1, 0], y]]))
+    before = encode(side, forecast, doc, pose, 0.7, 0.06)
+    after = encode(side, forecast, dict(doc, receiver="hidden", busy=float("nan")), pose, 0.7, 0.06)
+    assert before.shape == (29,)
+    np.testing.assert_array_equal(before, after)
+    actual, info = p.choose(side, doc, pose, forecast, 0.7, 0.06)
+    np.testing.assert_allclose(actual, v)
+    assert info["rank"] == 1 and "receiver" not in info
+    p.limit = 1
+    assert p.choose(side, doc, pose, forecast, 0.7, 0.06)[1] is None
+
+
+def test_nonprivileged_rally_value_uses_nominal_request_not_contact_or_future():
+    from supermimic.badminton.g1_cycle_rally import sample, unique_examples
+    from supermimic.badminton.g1_cycle_sequence import describe
+
+    doc = dict(goal(), incoming=[-12.0, 2.0, 1.0], outgoing=[13.0, 0.0, 6.0])
+    meta = dict(own=describe(doc))
+    event = dict(
+        side=0,
+        shot="own",
+        gap=0.08,
+        decision_s=0.13,
+        time=0.0,
+        impact=0.87,
+        predicted=[-3.0, 0.4, 2.0, 1.0, 0.0, -3.0],
+        nominal_request=[14.0, -1.0, 7.0],
+        requested=[10.0, 1.0, 4.0],
+        aim=dict(flight=1.45, receiver="private"),
+    )
+    row = dict(
+        seed=9,
+        decisions=[event],
+        stances=[{}, dict(start=[4.0, 0.7], yaw=0.086)],
+        nets=0,
+        cycles=[],
+        stable=False,
+    )
+    other = dict(
+        row,
+        decisions=[dict(event, requested=[0.0, 0.0, 0.0], aim=dict(flight=1.45))],
+        nets=4,
+        cycles=[dict(bilateral_cycle=True)],
+        stable=True,
+    )
+    a, b = [next(sample(r, meta)) for r in (row, other)]
+    np.testing.assert_array_equal(a[1], b[1])
+    np.testing.assert_array_equal(a[2], [0, 0, 0, 0, 0, 1])
+    np.testing.assert_array_equal(b[2], [1, 1, 1, 0, 1, 0])
+    unique = unique_examples()
+    assert len(list(unique(row, meta))) == 1
+    assert not list(unique(row, meta))
+    replied = dict(
+        other, cycles=[{"side": 0, "bilateral_cycle": False}, {"side": 1, "bilateral_cycle": True}]
+    )
+    assert not list(sample(dict(replied, fault="end"), meta, reply=True))
+    _, x, labels = next(sample(replied, meta, reply=True))
+    np.testing.assert_array_equal(x, a[1])
+    np.testing.assert_array_equal(labels, [1, 1, 1, 0, 1, 0])
+    assert next(sample(other, meta, reply=True))[2][4] == 0
+    assert next(sample(dict(replied, nets=5, fault="end"), meta, reply=True))[2][3] == 1
+    assert len(list(unique(other, meta))) == 1
+
+
+def test_recovery_snapshot_preserves_lag_and_controls_and_holds_out_whole_serves(tmp_path):
+    from supermimic.badminton.g1_cycle_recovery import WIDTHS, Recovery, split
+
+    seeds = np.arange(5, 11)
+    hard = seeds <= 6
+    train, valid = split(seeds, hard, 0.55)
+    assert not (train * valid).any() and train[1] > 0.55 and valid[0] == 0.5
+    assert np.all(split(seeds + 10000, hard, 0.55)[1] == valid)
+    with pytest.raises(ValueError, match="Duplicate"):
+        split(seeds % 2, hard, 0.5)
+    bank = SimpleNamespace(names=["alone"], docs=dict(alone=dict(goal(), follow=40)))
+    data = {k: np.zeros((6, v)) for k, v in WIDTHS.items()}
+    lag = 9 + seeds % 4
+    data.update(
+        seed=seeds,
+        fell=hard,
+        stable=~hard,
+        lag=lag,
+        age=lag + 7,
+        response=np.ones(6),
+        name=np.repeat("alone", 6),
+    )
+    data["q"][:, 3] = 1.0
+    data["goal"][:] = goal()["point"]
+    data["finish"][:] = goal()["finish_home"]
+    data["previous"][:, 0] = seeds
+    path = tmp_path / "starts.npz"
+    np.savez(path, **data)
+    r = Recovery([path], bank, "cpu", 9, 4, 0.4)
+    val = r.sample(False, 4, 122)
+    assert val["seed"].tolist() == [5, 10, 5, 10]
+    assert val["previous"][:, 0].tolist() == val["seed"].tolist()
+    assert (val["age"] == val["lag"] + 7).all()
+    assert set(r.sample(True, 400, 121)["seed"].tolist()) == {6, 7, 8, 9}
+    np.savez(path, **dict(data, lag=lag + 1))
+    with pytest.raises(ValueError, match="clock"):
+        Recovery([path], bank, "cpu", 9, 4, 0.4)
+
+
+def test_scan_is_bounded_even_if_observations_drop_and_never_spends_prep_time_twice():
+    from supermimic.badminton.g1_cycle_sensor import Sensor
+
+    old = Sensor(refresh=12)
+    new = Sensor(refresh=12, scan_gap=3)
+    assert old.recheck(7, 7, None) == 19 and old.recheck(7, 10, None) == 10
+    assert new.recheck(7, 7, None) == 10
+    assert new.recheck(7, 10, 18, 4) == 12
+    assert new.recheck(7, 12, 18, 4) == 12
+    assert new.recheck(7, 10, 100) == 19
+    tick = 7
+    for _ in range(9):
+        tick = new.recheck(7, tick, None)
+    assert tick == 19
+    assert new.recheck(98, 101, None) == 104
+    assert new.recheck(98, 109, None) == 110
+    with pytest.raises(ValueError):
+        Sensor(refresh=0, scan_gap=1)
+
+
+def test_fall_example_can_end_without_a_recovery_only_after_independent_confirmation():
+    from supermimic.badminton.g1_cycle_measure import check
+
+    row = dict(fault="fall", hits=[], cycles=[])
+    report = dict(
+        fault="fall",
+        strokes=[],
+        during_falls=[False, True],
+        same_grid=True,
+        max_motor_q_error=0.0,
+        max_ball_error=0.0,
+    )
+    check(row, report)
+    for other in (
+        dict(report, fault="ground"),
+        dict(report, during_falls=[False, False]),
+        dict(report, recovery_error=0.0),
+    ):
+        with pytest.raises(ValueError):
+            check(row, other)
+    with pytest.raises(ValueError):
+        check(dict(row, fault="ground"), report)
+
+
+def test_mixed_snapshot_keeps_tracking_error_and_uses_the_executed_motions_clock(tmp_path):
+    from supermimic.badminton.g1_cycle_recovery import WIDTHS, Recovery
+    from supermimic.badminton.g1_cycle_snapshots import local_snapshot
+
+    common = np.array([0.75, -0.31])
+    a = dict(goal(), follow=34)
+    b = dict(goal(), lead=25, follow=83, point=[-2.3, 0.15, 1.14])
+    src = {k: np.zeros(v) for k, v in WIDTHS.items()}
+    src["q"][3] = 1.0
+    src["q"][:3] = [-2.32, 0.15, 0.71]
+    src["goal"][:] = b["point"]
+    src["finish"][:] = b["finish_home"]
+    src["offset"][:] = [0.01, -0.009]
+    src["forecast"][:] = [*b["point"], -0.38, -0.22, -0.14]
+    ref = local_snapshot(src, common)
+    for key in ("q", "goal", "finish", "offset", "forecast"):
+        np.testing.assert_allclose(src[key][:2] - ref[key][:2], common)
+        np.testing.assert_array_equal(src[key][2:], ref[key][2:])
+    assert np.isclose(src["q"][0] - src["goal"][0], -0.02)
+    assert np.isclose(ref["q"][0] - ref["goal"][0], -0.02)
+    bank = SimpleNamespace(names=["b", "a"], docs=dict(b=b, a=a))
+    data = {key: np.stack([src[key]] * 4) for key in WIDTHS}
+    data["goal"][0] = a["point"]
+    data.update(
+        name=["a", "b", "b", "other"],
+        seed=[5, 10, 11, 12],
+        age=[16, 35, 36, 8],
+        lag=[9, 10, 11, 9],
+        response=np.zeros(4),
+        stable=np.ones(4, dtype=bool),
+        fell=np.zeros(4, dtype=bool),
+    )
+    p = tmp_path / "starts.npz"
+    np.savez(p, **data)
+    recovery = Recovery([p], bank, "cpu", 9, 4, 0.4)
+    assert recovery.steps == 74
+    assert list(recovery.sample(False, 2, 0)["motion"]) == [1, 0]
+    assert recovery.sample(True, 8, 0)["motion"].sum() == 0
+    with pytest.raises(ValueError, match="movement mismatch"):
+        np.savez(p, **dict(data, name=["b", "a", "b", "other"]))
+        Recovery([p], bank, "cpu", 9, 4, 0.4)
+
+
+def test_training_dataset_checks_labels_and_holds_out_whole_points(tmp_path):
+    from supermimic.badminton.g1_cycle_rally import LABELS, REPLY_LABELS
+    from supermimic.badminton.g1_cycle_sequence import load_dataset, split_groups
+
+    seeds = np.repeat(np.arange(219, dtype=np.int64), 2)
+    x = np.arange(3 * len(seeds), dtype=np.float32).reshape(-1, 3)
+    y = (x[:, [0, 1, 2, 1, 2, 0]] % 2).astype("f")
+    _, _, valid, counts = split_groups(seeds, x, y, 460)
+    assert np.array_equal(valid[::2], valid[1::2]) and counts["seeds"] == 219
+    path = tmp_path / "rows.npz"
+    data = dict(seed=seeds, inputs=x, targets=y, points=460, labels=LABELS)
+    np.savez(path, **data, valid=valid.numpy())
+    a, b, c, d = load_dataset(path, LABELS)
+    assert np.array_equal(a, x) and np.array_equal(b, y)
+    assert torch.equal(valid, c) and counts == d
+    with pytest.raises(ValueError, match="labels"):
+        load_dataset(path, REPLY_LABELS)
+    np.savez(path, **data, valid=~valid.numpy())
+    with pytest.raises(ValueError, match="groups"):
+        load_dataset(path, LABELS)
+
+
+def test_overhead_incentive_requires_a_high_lift_and_long_enough_flight():
+    from supermimic.badminton.g1_cycle_rally import overhead
+
+    v = np.array([12.0, 1.0, 15.8])
+    t = dict(predicted_intercept=np.array([4.2, -0.5, 2.5]), flight=1.55)
+    assert overhead(v, t) == pytest.approx(1.0)
+    assert overhead(v, dict(t, flight=0.7)) == 0.0
+    assert overhead(v, dict(t, predicted_intercept=[4.2, -0.5, 1.8])) == 0.0
+    assert overhead(v - [0.0, 0.0, 6.0], t) == 0.0
+
+
+def test_demonstration_bonus_requires_an_observed_legal_jump_in_window():
+    from supermimic.badminton.g1_cycle_partner import jump_credit
+
+    miss = dict(legal=False, bilateral_cycle=False)
+    done = dict(legal=True, bilateral_cycle=True)
+    game = dict(nets=5, cycles=[miss, miss, done, done, miss])
+    assert jump_credit(game, 0) == pytest.approx(0.35)
+    assert jump_credit(game, 1) == pytest.approx(1.0)
+    assert jump_credit(game, 3) == 0.0
+    assert jump_credit(dict(game, nets=2), 1) == 0.0
+    assert jump_credit(dict(game, cycles=[miss, dict(done, legal=False)]), 0) == 0.0
+
+
+def test_duel_can_steer_ranked_student_intents_without_requerying_a_teacher():
+    from supermimic.badminton.g1_cycle_duel import DIRECTIONS, Duel, DuelNet
+    from supermimic.badminton.video_flight import DRAG
+
+    step = (0.1, 150, 0, np.array([-2.65, -0.1, 1.2, -6.0, 2.0, -5.0]), None, -0.2)
+    v = np.array([13.0, -0.1, 16.5])
+    doc = dict(lead=51, follow=115, point=step[3][:3], home=[-3.6, -0.5], outgoing=[12.5, 0.0, 16.0])
+
+    def ranked(actor, side, choices, now, elapsed):
+        assert choices[0] is step and now == 1.09 and elapsed == 0.09 and side == 0
+        return [
+            (step, v, dict(cluster=7), dict(rally_value=0.89), -0.8),
+            (step, v * 1.08, dict(cluster=8), dict(rally_value=0.62), 0.5),
+        ]
+
+    p = SimpleNamespace(
+        hand="left",
+        d=SimpleNamespace(qpos=np.array([-3.6, -0.5, 0.74])),
+        docs=[doc],
+        step=109,
+        partner=object(),
+        rally=SimpleNamespace(ranked=ranked),
+    )
+    player = Duel(DuelNet(), routes=2)
+    choice, requested, goal, audit = player.choose(
+        p, np.array([3.7, 0.1]), [step], DRAG, now=1.09, elapsed=0.09
+    )
+    assert choice is step and goal["student_cluster"] == 7
+    assert audit["rally_value"] == 0.89 and audit["duel_alternatives"] == 2 * len(DIRECTIONS)
+    assert audit["duel_steer"] == 0
+    np.testing.assert_allclose(requested, v)
+
+
+def test_incoming_intent_context_uses_observations_and_respects_mirrored_axes():
+    from supermimic.badminton.g1_cycle_partner import arrival_context
+
+    state = np.array([1.91, 0.52, 2.64, -11.5, 0.52, 1.7])
+    pose = np.array([3.6, -0.2, 0.14])
+    a = arrival_context(0, pose, state, 0.16, 0.219, False)
+    b = arrival_context(1, pose * [-1, 1, -1], state * [-1, 1, 1, -1, 1, 1], 0.16, 0.219, False)
+    assert a.shape == (11,) and a.dtype == np.float32
+    np.testing.assert_allclose(a, b)
+    assert not np.array_equal(a, arrival_context(0, pose, state, 0.16, 0.219, True))
+    with pytest.raises(ValueError):
+        arrival_context(0, pose, state, -0.04, 0.219, False)
+
+
+def test_competitive_movement_credit_needs_the_measured_stable_recovery():
+    from supermimic.badminton.g1_cycle_duel import athletic, credit
+
+    move = dict(side=0, legal=True, stable=True, approach_m=3, bilateral_cycle=True)
+    assert athletic(move) == pytest.approx(1.0)
+    assert athletic(dict(move, stable=False)) == 0
+    assert athletic(dict(move, legal=False)) == 0
+    assert athletic(dict(move, bilateral_cycle=False, approach_m=0.05)) == 0
+    row = dict(
+        decisions=[dict(side=0, shot="lift"), dict(side=1, shot="smash")],
+        cycles=[dict(move, approach_m=0.1, bilateral_cycle=False), dict(move, side=1)],
+        winner=1,
+        side_ok=[True, True],
+    )
+    a = credit(row)
+    b = credit(row, agility=1)
+    assert b[0] - a[0] == pytest.approx(0.65)
+    assert b[1] - a[1] == pytest.approx(1)
+    row["cycles"][1]["stable"] = False
+    assert credit(row, agility=1) == credit(row)
+
+
+def test_preference_cost_applies_only_after_repeated_targets_of_this_player():
+    from supermimic.badminton.g1_cycle_rally import repetition_cost
+
+    low = np.array([3.5, -0.15, 1.08])
+    high = np.array([4.85, -1.3, 2.5])
+    targets = np.array([low, high])
+    assert not repetition_cost([], targets).any()
+    assert not repetition_cost([low], targets).any()
+    near, far = repetition_cost([low, low], targets)
+    assert near > 0.2 and far == 0
+    assert repetition_cost([low] * 5, targets)[0] > near
+    assert repetition_cost([low] * 5 + [high] * 9, targets)[0] == 0
+
+
+def test_landing_intervention_audit_rejects_changed_prefix_or_trajectory():
+    from supermimic.badminton.g1_cycle_ab import verify
+
+    doc = dict(
+        seed=5,
+        key="A",
+        level=1.0,
+        initial_ball=[2.0],
+        chosen="B",
+        scheduled=1.0,
+        strike_s=1.002,
+        contact=True,
+        outgoing=[2.0, 0.0, 5.0],
+        landing=[3.0, 2.0],
+    )
+    a = dict(
+        t=np.arange(200) * 0.01,
+        ball=np.zeros((200, 6)),
+        arc=np.zeros(200),
+        ctrl=np.zeros((200, 29)),
+        q=np.zeros((200, 36)),
+        v=np.zeros((200, 35)),
+        sole=np.zeros((200, 2)),
+        load=np.zeros((200, 2)),
+    )
+    b = {k: v.copy() for k, v in a.items()}
+    b["ctrl"][112:, 0] = 0.21
+    b["q"][113:, 1] = 0.08
+    assert verify([doc, doc], [a, b])["first_command_change"] == pytest.approx(1.12)
+    b["q"][112, 0] = 0.4
+    with pytest.raises(ValueError, match="state"):
+        verify([doc, doc], [a, b])
+    b["q"][112, 0] = 0.0
+    b["ctrl"][102, 0] = 0.03
+    with pytest.raises(ValueError, match="command"):
+        verify([doc, doc], [a, b])
+    b["ball"][160, 1] = 0.1
+    with pytest.raises(ValueError, match="trajectory"):
+        verify([doc, doc], [a, b])
+
+
+def test_exploration_change_preserves_control_mean_and_value():
+    from supermimic.badminton.g1_cycle_rl import Actor, scale_exploration
+
+    net = Actor(195, 24, 0.14)
+    x = torch.randn(7, 195)
+    before, noise, value = net(x)
+    scale_exploration(net, 0.56)
+    after, changed, estimate = net(x)
+    assert torch.equal(before, after) and torch.equal(value, estimate)
+    torch.testing.assert_close(changed, noise * 0.56)
+    with pytest.raises(ValueError):
+        scale_exploration(net, 0.0)
+
+
+def test_gating_an_extra_wrist_stage_is_based_on_planned_height_only():
+    from supermimic.badminton.g1_cycle_reach import wrist_stages
+
+    early = SimpleNamespace(window=10, keys={"@left": True})
+    high = SimpleNamespace(window=7, keys={"@left": True}, min_height=1.75)
+    later = SimpleNamespace(window=4, keys={"@left": True})
+    models = [early, high, later]
+    assert wrist_stages(models, "serve_left", "serve_left", 1.74) == [early, later]
+    assert wrist_stages(models, "serve_left", "serve_left", 1.75) == models
+    assert wrist_stages(models, "serve_right", "serve_right", 2.6) == []
+
+
+def test_long_rally_quality_requires_both_players_and_a_natural_end():
+    from supermimic.badminton.g1_cycle_evidence import paired
+
+    cycles = [
+        dict(
+            side=s,
+            planned=True,
+            legal=True,
+            shot=f"{s}_{i}",
+            root_at_launch=[1.25 * i, 0, 1.1],
+            approach_m=1.08,
+            bilateral_cycle=True,
+        )
+        for i in range(2)
+        for s in (0, 1)
+    ]
+    a = dict(
+        key="match",
+        seed=7,
+        opening=[1.0],
+        nets=9,
+        fault="ground",
+        stable=True,
+        cycles=cycles,
+        motor_audit=[dict(joint_excess_rad=0.08)] * 2,
+    )
+    for b in (dict(a, fault="end"), dict(a, stable=False), dict(a, nets=7)):
+        scores = paired([a], [b], samples=5)["metrics"]
+        for name in (
+            "finished8_both_jumps",
+            "finished8_both_move",
+            "finished8_both_wide",
+            "finished8_both_jump_01",
+        ):
+            assert scores[name]["mean_change"] == -1
+    b = dict(a, motor_audit=[a["motor_audit"][0], dict(joint_excess_rad=0.11)])
+    scores = paired([a], [b], samples=5)["metrics"]
+    assert scores["finished8_both_jumps"]["candidate"] == 1
+    assert scores["finished8_both_jump_01"]["candidate"] == 0
+
+
+def test_preference_pairs_are_one_observed_launch_and_one_split():
+    from supermimic.badminton.g1_cycle_rank import held_out, pairs
+
+    seq = np.array([4, 6, 4, 8, 4, 8])
+    a, b = pairs(seq)
+    assert sorted(zip(a.tolist(), b.tolist(), strict=True)) == [(0, 2), (0, 4), (2, 4), (3, 5)]
+    np.testing.assert_array_equal(seq[a], seq[b])
+    np.testing.assert_array_equal(held_out(seq)[a], held_out(seq)[b])
+    np.testing.assert_array_equal(held_out(seq), (seq * 421 + 347) % 7 == 0)
+    assert pairs(np.arange(7)).shape == (2, 0)
+
+
+def test_preference_plane_depends_on_anticipated_motion_only():
+    from supermimic.badminton.g1_cycle_rank import geometry
+
+    x = torch.zeros(4, 38)
+    x[:, 8], x[:, 11], x[:, 22] = -9, 20, -8
+    x[:, 14:17] = torch.tensor([[0.2, 0, 0], [0, 0.2, 0], [0, 0, -0.1], [0, 0, 0]])
+    y = geometry(x)
+    torch.testing.assert_close(y[:, :38], x)
+    torch.testing.assert_close(y[:, 38], x[:, 14])
+    torch.testing.assert_close(y[:, 39], x[:, 15])
+    torch.testing.assert_close(y[:, 40], x[:, 16])
+    assert torch.isfinite(geometry(torch.zeros_like(x))).all()
+    with pytest.raises(ValueError):
+        geometry(torch.zeros(4, 39))
+
+
+def test_preference_ranking_cannot_trade_future_labels_for_inputs():
+    from supermimic.badminton.g1_cycle_rank import blend, encode_row
+
+    item = dict(
+        chosen="arc_right",
+        decision_x=list(range(38)),
+        contact=True,
+        return_stable=True,
+        bilateral_cycle=True,
+        fall=False,
+        self_penetration_m=0.006,
+        max_joint_excess_rad=0.057,
+        seed=315,
+    )
+    a = encode_row(item)
+    b = encode_row(
+        dict(item, max_joint_excess_rad=0.23, fall=True, bilateral_cycle=False, return_stable=False)
+    )
+    assert a[:2] == b[:2]
+    np.testing.assert_array_equal(a[2], b[2])
+    assert a[3][-1] == 1 and b[3][-1] == 0
+    assert b[3][5] == b[3][6] == 1
+    prior = np.array([[0.3, 0.2, 0.17, 0.09, 0.1]])
+    pred = np.array([[0.9, 0.8, 0.4, 0.18, 0.1, 0.3, 0.1, 0.27]])
+    xx, penalty = blend(prior, pred, 0.5, 0.2)
+    np.testing.assert_allclose(xx, 0.5 * (prior + pred[:, :5]))
+    assert penalty.shape == (1,) and penalty[0] > 0
+    for share, cost in [(-0.1, 0.0), (1.2, 0.02), (0.5, -0.01), (0.1, np.nan)]:
+        with pytest.raises(ValueError):
+            blend(prior, pred, share, cost)
+
+
+def test_preference_loss_rewards_matched_order_and_ignores_ties():
+    from supermimic.badminton.g1_cycle_rank import compare
+
+    y = torch.tensor([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0]])
+    a = torch.tensor([[0.15, -0.50, 0.0], [-0.10, 0.90, 0.4]])
+    pair = torch.tensor([[0], [1]])
+    assert compare(a, y, pair) < compare(-a, y, pair)
+    assert compare(a, y, pair).item() == compare(a[:, :2], y[:, :2], pair).item()
+    assert compare(a, torch.zeros_like(y), pair).item() == 0.0
+    assert compare(a, y, pair).item() == compare(a, y, pair.flip(0)).item()
+
+
+def test_preference_load_new_goals_and_preserve_existing_prior(tmp_path):
+    from supermimic.badminton.g1_cycle_rank import (
+        FORMAT,
+        TARGETS,
+        Preference,
+        RankNet,
+        geometry,
+    )
+
+    path = tmp_path / "pref.pt"
+    x = torch.randn(2, 38)
+    width = geometry(x).shape[-1]
+    net = RankNet(2, width, 24).eval()
+    torch.save(
+        dict(
+            version=FORMAT,
+            labels=TARGETS,
+            names=["a", "b"],
+            width=width,
+            hidden=24,
+            states=[net.state_dict()],
+        ),
+        path,
+    )
+    prior = np.full((2, 5), 0.3)
+    unchanged, cost = Preference(path, ["a", "new"], 0.0, 0.0).apply(prior, x, np.arange(2))
+    np.testing.assert_array_equal(unchanged, prior)
+    np.testing.assert_array_equal(cost, np.zeros(2))
+    projected, _ = Preference(path, ["new", "a"], 1.0, 0.12).apply(prior, x, np.arange(2))
+    expected = net(geometry(x), torch.tensor([2, 0])).sigmoid().detach().numpy()
+    np.testing.assert_allclose(projected, expected[:, :5], rtol=1e-6)
+
+
+def test_shuttle_memory_uses_only_measured_ball_and_own_last_request():
+    from supermimic.badminton.g1_cycle_partner import last_plan, memory
+    from supermimic.badminton.video_flight import DRAG, flight
+
+    z = np.array([3.25, -0.24, 2.4])
+    v = np.array([-42.0, 3.1, -1.4])
+    shift, speed = flight(v, 0.19, steps=36)
+    state = np.r_[z + shift, speed]
+    pose = np.array([3.65, -0.48, 0.0])
+    prev = dict(predicted=[-3.50, -0.15, 0.9, -11.0, 1.0, -3.0], requested=[14.0, 0.54, 16.8], impact=0.95)
+    trace = last_plan(prev)
+    expected = memory(0, pose, state, 0.19, DRAG, False, 2.4, trace)
+    assert expected.shape == (28,)
+    np.testing.assert_allclose(expected[8:11], z - np.r_[pose[:2], 0.0], atol=2e-4)
+    np.testing.assert_allclose(expected[11:14], v, atol=0.002)
+    # Private or after-the-fact fields must never leak into the student.
+    corrupt = dict(
+        prev,
+        state=[100.0] * 6,
+        free=91.0,
+        shot="any",
+        forecast="unknown",
+        aim={"receiver": "secret"},
+        outgoing=[-9.0] * 3,
+    )
+    np.testing.assert_array_equal(
+        expected, memory(0, pose, state, 0.19, DRAG, False, 2.4, last_plan(corrupt))
+    )
+    assert not np.array_equal(expected, memory(0, pose, state, 0.19, DRAG, False, 2.4, None))
+    with pytest.raises(ValueError):
+        memory(0, pose, state, 0.19, DRAG, False, 0.70, trace)
+    with pytest.raises(ValueError):
+        memory(0, pose, state, 0.19, DRAG, True, 2.4, trace)
+
+
+def test_shuttle_memory_mirror_and_large_velocity():
+    from supermimic.badminton.g1_cycle_partner import memory
+
+    state = np.array([2.7, 0.2, 1.6, -31.0, 5.0, 2.0])
+    pose = np.array([3.65, -0.48, 0.14])
+    a = memory(0, pose, state, 0.31, 0.22, True, 0.0, None)
+    b = memory(1, pose * [-1, 1, -1], state * [-1, 1, 1, -1, 1, 1], 0.31, 0.22, True, 0.0, None)
+    np.testing.assert_allclose(a, b)
+    assert np.isfinite(a).all() and np.linalg.norm(a[11:14]) <= 96.001
+    np.testing.assert_array_equal(a[14:], np.zeros(14))
+
+
+def test_training_teacher_uses_only_preceding_publication_time():
+    from supermimic.badminton.g1_cycle_dagger import support
+
+    start = np.array([3.65, -0.48])
+    docs = dict(tip_right=dict(finish_home=[2.4, -0.20]))
+    previous = dict(side=1, shot="tip_right", displacement=[0.4, 0.6], ready_start=3.10, free=3.60)
+    a, t = support(docs, start, previous, 2.87)
+    np.testing.assert_allclose(a, [2.80, 0.40])
+    assert t == 310
+    assert support(docs, start, dict(previous, free=4.2), 2.87)[1] == t
+    assert support(docs, start, previous, 3.27)[1] == 360
+    # Neither reading the receiver nor reconstructing its stance can mutate data.
+    q, t = support(docs, start, None, 1.1)
+    q[0] = 100.0
+    assert start[0] == 3.65 and t == 0
+    with pytest.raises(ValueError):
+        support(docs, start, dict(previous, shot="other"), 2.88)
+
+
+def test_training_teacher_respects_rotation_and_physical_step():
+    from supermimic.badminton.g1_cycle_dagger import Receiver
+
+    doc = dict(hand="right", point=[2.0, 0.8, 1.2], home=[3.0, 0.3], finish_home=[2.8, 0.2], lead=40)
+    body = Receiver({"run_right": doc}, "right", set())
+    start = np.array([3.0, 0.3])
+    pose = dict(start=[3.3, -0.45], yaw=np.pi / 2)
+    prev = dict(shot="run_right", displacement=[0.2, 0.6], free=3.19)
+    body.locate(start, pose, prev, 2.5)
+    np.testing.assert_allclose(body.world_starts, [[2.8, -0.45]])
+    np.testing.assert_allclose(body.world_points, [[2.3, -1.45, 1.2]])
+    assert body.free == 319 and body.available().all()
+    body.locate(start, pose, None, 0.4)
+    np.testing.assert_allclose(body.world_starts, [[3.3, -0.45]])
+    assert body.free == 0
+
+
+def test_route_comparison_gate_uses_feasible_forecasts_not_landing_zone():
+    from supermimic.badminton.g1_cycle_rank import eligible
+
+    projected = np.array([[2.0, 1.2, 1.21, -7.0, 0.1, -1.8], [1.0, 0.9, 2.19, -6.0, 0.0, -0.3]])
+    assert not eligible(projected, 2.20)
+    assert eligible(projected, 0.0)
+    projected[1, 2] = 2.20
+    assert eligible(projected, 2.20)
+    assert eligible(projected[::-1], 2.20)
+    assert not eligible(projected[:0], 2.20)
+    for floor in (-0.1, np.nan, np.inf):
+        with pytest.raises(ValueError):
+            eligible(projected, floor)
+
+
+def test_recovery_kicks_do_not_change_split_states_or_validation():
+    from supermimic.badminton.g1_cycle_recovery import perturb
+
+    seed = 52018
+    s = {
+        "v": torch.ones(100, 35),
+        "bias": torch.zeros(100, 29),
+        "response": torch.zeros(100),
+        "q": torch.randn(100, 36),
+        "motion": torch.arange(100),
+    }
+    original = {k: v.clone() for k, v in s.items()}
+    global_rng = torch.random.get_rng_state()
+    assert perturb(s, 0.0, seed, training=True) is s
+    assert perturb(s, 1.0, seed, training=False) is s
+    a = perturb(s, 1.0, seed, training=True)
+    b = perturb(s, 1.0, seed, training=True)
+    c = perturb(s, 1.0, seed + 1, training=True)
+    for k in original:
+        assert torch.equal(a[k], b[k])
+        assert torch.equal(s[k], original[k])
+        if k in {"q", "motion"}:
+            assert torch.equal(s[k], a[k])
+        else:
+            assert not torch.equal(a[k], c[k])
+    assert torch.equal(global_rng, torch.random.get_rng_state())
+    assert torch.max(torch.abs(a["v"][:, :3] - 1)) < 0.05501
+    assert torch.max(torch.abs(a["v"][:, 3:6] - 1)) < 0.08001
+    assert torch.max(torch.abs(a["v"][:, 6:] - 1)) < 0.04501
+    assert a["bias"].abs().max() <= 0.0004
+    assert a["response"].min() >= 0 and a["response"].max() <= 0.008
+    for scale in (-0.1, 2.1, np.nan):
+        with pytest.raises(ValueError):
+            perturb(s, scale, seed, training=True)
+
+
+def test_aggregate_observed_student_and_teacher_points(tmp_path):
+    from supermimic.badminton.g1_cycle_partner import aggregate
+
+    def save(name, seeds, width=57, bad=False):
+        seed = np.array(seeds, np.int64)
+        n = len(seeds)
+        p = tmp_path / name
+        np.savez(
+            p,
+            inputs=np.ones((n, width), np.float32),
+            labels=np.ones((n, 4), np.float32),
+            weight=np.linspace(0.25, 1.25, n, dtype=np.float32),
+            valid=(seed % 7 == 3) ^ bad,
+            seed=seed,
+            games=len(set(seeds)),
+        )
+        return p
+
+    a = save("teacher.npz", [1, 1, 3, 4])
+    b = save("student.npz", [10, 12, 12])
+    x, y, s, w, g = aggregate([a, b])
+    np.testing.assert_array_equal(s, [1, 1, 3, 4, 10, 12, 12])
+    assert x.shape == (7, 57) and y.shape == (7, 4) and w[4] == 0.25 and g == 5
+    for mixed in ([a, a], [a, save("corrupt.npz", [15, 17], bad=True)], [a, save("bad.npz", [3, 16], 29)]):
+        with pytest.raises(ValueError):
+            aggregate(mixed)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_receiver_recentring_matches_camera_transform_and_preserves_measured_history(side):
+    from supermimic.badminton.g1_cycle_observer import recenter
+    from supermimic.badminton.g1_cycle_partner import (
+        axes,
+        encode,
+        intended_position,
+        memory,
+    )
+
+    pose = np.array([(-1) ** side * 3.0, 0.28, 0.23])
+    delta = np.array([0.47, -0.35])
+    moving = pose.copy()
+    moving[:2] += axes(side, pose[2]).T @ delta
+    sample = np.array([2.0, 0.4, 1.8, -7.0, 0.4, -1.5])
+    f = np.array([-3.6, 0.8, 1.5, -3.1, 0.0, -4.6])
+    last = (np.array([-3.7, 0.1, 1.5]), np.array([21.0, 4.0, 14.0]), 1.1)
+
+    def make(origin):
+        return np.r_[
+            encode(side, f, {**goal(), "outgoing": [19.0, 1.0, 13.0]}, origin, 0.76, 0.01),
+            memory(side, origin, sample, 0.18, 0.13, False, 2.5, last),
+        ]
+
+    x = make(pose)
+    original = x.copy()
+    adjusted = recenter(x[None], delta[None])
+    np.testing.assert_allclose(adjusted[0], make(moving), atol=2e-6)
+    np.testing.assert_array_equal(x, original)
+    t = np.array([0.74, 0.21, 1.5, 1.2])
+    np.testing.assert_allclose(
+        intended_position(side, moving, t), intended_position(side, pose, t + np.r_[delta, 0.0, 0.0])
+    )
+    x[43:] = 0.0
+    assert not recenter(x[None], delta[None])[0, 43:].any()
+    with pytest.raises(ValueError):
+        recenter(x[None, :29], delta[None])
+
+
+def test_receiver_offset_label_obeys_previous_support_and_clock():
+    from supermimic.badminton.g1_cycle_observer import target
+
+    goal_a = {"finish_home": [-3.1, 0.6]}
+    prev = dict(shot="run", displacement=[0.5, -0.4], ready_start=2.6, free=3.7)
+    # At the current decision an additional recovery action has not begun.
+    expected = target({"run": goal_a}, np.array([-3.0, 0]), prev, 2.26, 1)
+    np.testing.assert_allclose(expected, [-0.4, 0.2, 0.34], atol=2e-7)
+    np.testing.assert_allclose(target({}, np.array([3.0, 1.0]), None, 2.0, 0), 0)
+
+
+def test_sole_domain_changes_only_selected_contact_parameters():
+    from supermimic.badminton.g1_cycle_native import configure_ground
+
+    m = SimpleNamespace(
+        geom_solref=np.tile([0.02, 1.0], (20, 1)), geom_friction=np.tile([0.6, 0.005, 0.0001], (20, 1))
+    )
+    player = SimpleNamespace(
+        m=m,
+        mot=SimpleNamespace(foot_capsules=np.arange(1, 15).reshape(2, 7)),
+        _stance_cache={"old": "nominal"},
+    )
+    configure_ground(player, None, None)
+    assert "old" in player._stance_cache
+    for t, mu in [(0.0001, None), (-0.1, 0.5), (0.1, np.nan), (None, 0.0), (np.nan, 0.5)]:
+        with pytest.raises(ValueError):
+            configure_ground(player, t, mu)
+    np.testing.assert_allclose(m.geom_solref[:, 0], 0.02)
+    configure_ground(player, 0.012, 0.66)
+    assert not player._stance_cache
+    np.testing.assert_allclose(m.geom_solref[1:15, 0], 0.012)
+    np.testing.assert_allclose(m.geom_friction[1:15, 0], 0.66)
+    np.testing.assert_allclose(m.geom_solref[[0, 15], 0], 0.02)
+    np.testing.assert_allclose(m.geom_friction[[0, 15], 0], 0.6)
+    np.testing.assert_allclose(m.geom_solref[:, 1], 1.0)
+    np.testing.assert_allclose(m.geom_friction[:, 1], 0.005)
+
+
+def test_surface_domains_keep_unrelated_geometries_and_one_control_group():
+    from supermimic.badminton.g1_cycle_ground import domains, material
+
+    profiles = domains(1.0)
+    assert profiles.shape == (8, 2)
+    np.testing.assert_allclose(profiles[0], [0.020, 0.60])
+    assert len(np.unique(profiles, axis=0)) == 8
+    source = torch.tensor([[[0.02, 1.0]] * 17])
+    out = material(source, [1, 2, 3], profiles[:, 0])
+    assert out.shape == (8, 17, 2)
+    assert torch.all(out[:, :, 1] == 1)
+    torch.testing.assert_close(out[0], source[0])
+    torch.testing.assert_close(out[:, 0], source[0, 0].expand(8, 2))
+    np.testing.assert_allclose(out[:, 2, 0], profiles[:, 0])
+    np.testing.assert_allclose(source[:, :, 0], 0.02)
+    for x in (-0.1, np.nan, 1.6):
+        with pytest.raises(ValueError):
+            domains(x)
+
+
+def test_ground_residual_transforms_feedback_reference_without_replacing_plant_state():
+    from supermimic.badminton.g1_cycle import features, labels
+    from supermimic.badminton.g1_cycle_floor import adapt, fit
+
+    d = {**goal(), "incoming": [-11.0, 0.3, -3.0], "outgoing": [26.0, 4.0, -2.0]}
+    n = d["lead"] + d["follow"]
+    q = np.zeros((n + 1, 36))
+    q[:, 3] = 1.0
+    nominal = dict(
+        q=q,
+        v=np.zeros((n + 1, 35)),
+        K=np.zeros((n, 29, 70)),
+        rest_gain=np.ones((29, 70)),
+        ctrl=np.zeros((n, 29)),
+        standing=np.zeros(29),
+        steps=np.full(n, 20),
+        t=np.arange(n + 1) * 0.01,
+        hits=np.zeros((n + 1, 8)),
+        recoil=np.zeros((n, 35)),
+    )
+    new = {k: x.copy() for k, x in nominal.items()}
+    new["q"][3:7, 0] = 0.008
+    new["ctrl"][2, 5] = 0.048
+    new["K"][4, 6, 2] = 0.23
+    x = features(d, np.arange(n + 1))
+    y = labels(new, d) - labels(nominal, d)
+    net, report = fit(x, y, 40, 518, 1e-9)
+    assert report["action"] < 1e-5
+    updated = adapt(net, nominal, d)
+    for key in nominal:
+        np.testing.assert_allclose(updated[key], new[key], atol=2e-5)
+    assert nominal["ctrl"][2, 5] == 0.0
+    assert not nominal["K"].any()
+    with pytest.raises(ValueError):
+        adapt(net, nominal, d, 1.25)
+
+
+def test_contact_bank_can_only_select_from_past_measured_transitions(monkeypatch):
+    from supermimic.badminton import g1_cycle_material as surface
+
+    base = ["ready", "first", "second"]
+    books = surface.Books(base, [{1: "lower grip"}, {2: "short response"}])
+    monkeypatch.setattr(surface, "build", lambda hand: (None, None, None))
+    a = surface.Observer("left", books, [surface.DEFAULT, (0.020, 0.55), (0.012, 0.6)], 0.0)
+    with pytest.raises(ValueError):
+        a.decide()
+    ctrl = np.full(29, 0.13)
+    q = np.zeros(36)
+    q[3] = 1.0
+    v = np.zeros(35)
+    with pytest.raises(ValueError):
+        a.command(ctrl)
+    a.measure(q, v)
+    a.command(ctrl)
+    with pytest.raises(ValueError):
+        a.decide()
+    v[4] += 0.2
+    ctrl[0] = 0.8
+    q[4] += 0.02
+    a.measure(q, v)
+    assert a.states[0][0][4] == a.states[0][1][4] == 0.0 and a.targets[0][0] == 0.13
+    a.residual = lambda profile: np.array([[abs(profile[1] - 0.551)]])
+    meta = a.decide()
+    assert meta["material_choice"] == 1 and meta["material_samples"] == 1
+    assert books[1] == "lower grip" and books[-1] == "second"
+    assert base == ["ready", "first", "second"]
+    a.reset(231)
+    assert not a.targets and not a.states and books[1] == "first"
+    for bad in (None, (np.nan, 0.6), (0.012, 0.0), (0.012, 2.0), (0.012,)):
+        with pytest.raises(ValueError):
+            surface.material_pair(bad)
+    with pytest.raises(ValueError):
+        surface.Observer("right", books, [surface.DEFAULT, surface.DEFAULT, (0.012, 0.6)], 0.0)
+
+
+def test_ground_prediction_uses_a_private_plant_and_handles_motor_inputs():
+    from supermimic.badminton.g1_cycle_material import DEFAULT, Books, Observer
+    from supermimic.badminton.g1_skills import equilibrium
+
+    m, d, w = build("left")
+    observer = Observer("left", Books(["baseline"], [{0: "firm"}]), [DEFAULT, (0.012, 0.60)], 0.0)
+    assert observer.m is not m
+    q, u = equilibrium(m, w, "left", (-3.5, 0.0))
+    d.qpos[:] = q
+    d.qvel[:] = 0.0
+    d.qvel[2] = -0.08
+    d.ctrl[w.a] = u
+    m.geom_solref[w.foot_capsules.ravel(), 0] = 0.012
+    observer.measure(d.qpos, d.qvel)
+    for _ in range(4):
+        observer.command(d.ctrl[w.a])
+        mujoco.mj_step(m, d, nstep=20)
+        observer.measure(d.qpos, d.qvel)
+    snapshot = d.qpos.copy(), d.qvel.copy(), d.ctrl.copy(), float(d.time)
+    report = observer.decide()
+    assert report["material_choice"] == 1
+    assert report["material_scores"][0] > report["material_scores"][1] + 1.0e-5
+    np.testing.assert_array_equal(d.qpos, snapshot[0])
+    np.testing.assert_array_equal(d.qvel, snapshot[1])
+    np.testing.assert_array_equal(d.ctrl, snapshot[2])
+    assert d.time == snapshot[3]
+
+
+def test_sole_identification_starts_with_material_independent_standing_commands(monkeypatch):
+    from supermimic.badminton import g1_cycle_native as native
+
+    m, d, w = build("right")
+    player = SimpleNamespace(m=m, d=d, mot=w, hand="right", _stance_cache={})
+    native.apply_material([player], SimpleNamespace(sole_time=0.012, sole_friction=0.55, blind_sole=True))
+    assert player.support_model[0] is not player.m
+    np.testing.assert_allclose(player.m.geom_solref[w.foot_capsules, 0], 0.012)
+    np.testing.assert_allclose(player.support_model[0].geom_solref[w.foot_capsules, 0], 0.02)
+    np.testing.assert_allclose(player.support_model[0].geom_friction[w.foot_capsules, 0], 0.60)
+    monkeypatch.setattr(native, "equilibrium", lambda model, act, hand, home: (model, act))
+    model, motors = native.Motor.ready(player, (3.1, 0.20))
+    assert model is player.support_model[0] and motors is player.support_model[1]
+
+
+def test_floor_signature_only_sees_the_first_six_intervals():
+    from supermimic.badminton.g1_cycle_proprio import support_features
+
+    rng = np.random.default_rng(752)
+    states = [(rng.normal(size=36), rng.normal(size=35)) for _ in range(9)]
+    commands = rng.normal(size=(8, 29))
+    expected = support_features(states[:7], commands[:6])
+    assert expected.shape == (186,)
+    for k, (q, v) in enumerate(states):
+        q[:] = np.nan
+        v[18 if k <= 6 else 0 :] = np.nan
+    commands[:, 12:] = np.nan
+    commands[6:] = np.nan
+    commands[:6, :12] += 4.5
+    np.testing.assert_array_equal(expected, support_features(states, commands))
+    with pytest.raises(ValueError):
+        support_features(states[:6], commands[:5])
+    commands[1, 3] = np.nan
+    with pytest.raises(ValueError):
+        support_features(states, commands)
+
+
+def test_leg_excitation_search_preserves_support_and_never_targets_an_arm(tmp_path):
+    from supermimic.badminton.g1_cycle_excitation import pulses
+    from supermimic.badminton.g1_cycle_proprio import excitation, probe
+
+    path = tmp_path / "probe.npz"
+    for x in pulses(12, 48):
+        np.savez(path, selected=x)
+        np.testing.assert_array_equal(probe(path), x)
+    for j, offset in [(15, 0.01), (1, 0.2), (0, np.nan)]:
+        x = excitation(0.0)
+        x[0, j], x[1, j] = offset, -offset
+        np.savez(path, selected=x)
+        with pytest.raises(ValueError):
+            probe(path)
+    x = excitation(0.1)
+    x[1, 4] = 0.0
+    np.savez(path, selected=x)
+    with pytest.raises(ValueError):
+        probe(path)
+
+
+def test_floor_observer_split_groups_duplicates_and_normalizes_training_only(tmp_path):
+    from supermimic.badminton.g1_cycle_proprio import Detector, model, prepare
+
+    file = tmp_path / "paired.npz"
+    profiles = [(0.020, 0.6), (0.012, 0.6), (0.020, 0.55)]
+    x = np.zeros((4, 3, 186))
+    x[-1] = 1000.0
+    x[:, 2] = -3.0
+    np.savez(file, x=x, profiles=profiles, seed=[1, 2, 3, 5])
+    used, mean, std, train, valid, pulse = prepare(file, 2)
+    assert tuple(train.shape) == (3, 2, 186) and tuple(valid.shape) == (1, 2, 186)
+    assert mean.abs().max() == 0 and valid.min() == 7
+    path = tmp_path / "model.pt"
+    torch.save(
+        dict(
+            version=1,
+            pulse=pulse,
+            profiles=used,
+            mean=mean,
+            std=std,
+            width=12,
+            states=[model(12, 2).state_dict()],
+        ),
+        path,
+    )
+    det = Detector(path, used)
+    pr = det([(np.zeros(36), np.ones(35))] * 7, [np.zeros(29)] * 6)
+    np.testing.assert_allclose(pr.sum(), 1.0, atol=1.0e-6)
+    with pytest.raises(ValueError):
+        Detector(path, used[::-1])
+    with pytest.raises(ValueError):
+        Detector(path, used, 0.01)
+    np.savez(file, x=x, profiles=profiles, seed=[1, 1, 2, 5])
+    with pytest.raises(ValueError):
+        prepare(file, 2)
+
+
+def test_warp_save_every_keeps_final_and_probe_checkpoints():
+    from supermimic.badminton.g1_cycle_rl import save_due
+
+    assert save_due(17, 8, True) and save_due(32, 8, False)
+    assert not save_due(30, 8, False)
+    with pytest.raises(ValueError):
+        save_due(1, 0, True)
+
+
+def test_idle_support_corrector_ignores_balanced_landings_and_rejects_unstable_alternatives():
+    from supermimic.badminton.g1_cycle_replant import offsets, select
+
+    q = np.r_[0.0, 0.0, 0.74, 1.0, np.zeros(32)]
+    v = np.zeros(35)
+    dx = offsets(q, v, q, np.array([-0.45, 0.2]))
+    assert np.linalg.norm(dx, axis=1).max() <= 0.2450001
+    x = np.tile(np.r_[q, v], (len(dx), 106, 1))
+    x[:, :, :2] += dx[:, None]
+    assert select(x, q, dx) == 0
+    x[:-1, -1, 2] = 0.35
+    assert select(x, q, dx) == len(dx) - 1
+    x[-1, -1, 36] = 0.8
+    assert select(x, q, dx) == 0
+    x[4, -1, 1] = np.inf
+    with pytest.raises(ValueError):
+        select(x, q, dx)
+
+
+def test_rally_context_warm_start_and_independent_own_memory():
+    from supermimic.badminton.g1_cycle_duel import WIDTH, DuelNet
+    from supermimic.badminton.g1_cycle_history import RallyMemory, expand
+
+    x = np.random.default_rng(71).normal(size=(9, WIDTH)).astype("f")
+    x[:, 0] = 1.0
+    y = expand(x, [])
+    np.testing.assert_array_equal(x, y[:, :WIDTH])
+    assert not y[:, WIDTH + 8 :].any()
+    z = expand(x, [x[0], x[1]])
+    assert z[1, WIDTH + 13] == 0 and z[0, WIDTH + 21] == 0 and z[0, WIDTH + 13] > 0
+    rival = x[0].copy()
+    rival[0] = -1.0
+    with pytest.raises(ValueError):
+        expand(x, [rival])
+    base = DuelNet()
+    net = RallyMemory(base)
+    prior = torch.randn(9)
+    old, _ = base(torch.tensor(x), prior)
+    new, _ = net(torch.tensor(z), prior)
+    torch.testing.assert_close(new, old)
+    assert not any(q.requires_grad for q in net.base.parameters())
+
+
+def test_rally_targets_use_physical_motion_and_mask_censored_replies():
+    from supermimic.badminton.g1_cycle_history import events, rewards
+
+    row = dict(
+        decisions=[dict(side=0, shot="a"), dict(side=1, shot="b"), dict(side=0, shot="a")],
+        side_ok=[True, True],
+        stable=True,
+        fault="end",
+        winner=None,
+        cycles=[
+            dict(
+                side=i % 2,
+                root_at_hit=[2.0, 0.1, 0.8],
+                legal=True,
+                stable=True,
+                approach_m=0.5,
+                bilateral_cycle=False,
+            )
+            for i in range(3)
+        ],
+    )
+    slow, _ = rewards(row, 1.0, 1.0, 1.0)
+    y = events(row, 2)
+    assert y[4] == 0.0 and (y[5:9] == -1.0).all() and y[10] == -1.0
+    row["cycles"][2].update(root_at_hit=[2.0, 1.9, 1.14], approach_m=1.7, bilateral_cycle=True)
+    fast, data = rewards(row, 1.0, 1.0, 1.0)
+    assert fast[2] > slow[2] and fast[1] > slow[1] and fast[0] > slow[0]
+    assert (data[2][2:5] == 1.0).all()
+    assert data[1][6] == 1.0
+    row.update(winner=1, fault="ground")
+    assert events(row, 2)[10] == 0.0 and events(row, 1)[10] == 1.0
+
+
+def test_rally_context_parameters_update_on_policy_and_reload(tmp_path):
+    from supermimic.badminton.g1_cycle_arena import pack, update
+    from supermimic.badminton.g1_cycle_duel import load_policy
+    from supermimic.badminton.g1_cycle_history import LABELS, RallyMemory
+
+    net = RallyMemory()
+    opt = torch.optim.AdamW(net.parameters(), lr=1.0e-3)
+    samples = []
+    with torch.no_grad():
+        for i in range(8):
+            x = torch.randn(i + 2, net.width)
+            prior = torch.randn(len(x))
+            logits, v = net(x, prior)
+            samples.append(
+                dict(
+                    prior=prior,
+                    state=x,
+                    choice=0,
+                    value=float(v),
+                    logp=float(logits.log_softmax(-1)[0]),
+                    target=0.5 * i,
+                )
+            )
+    labels = torch.zeros((8, len(LABELS)))
+    before = net.actor[-1].weight.detach().clone()
+    update(net, opt, pack(samples), 2, labels=labels)
+    assert not torch.equal(before, net.actor[-1].weight)
+    path = tmp_path / "context.pt"
+    torch.save(dict(format=net.checkpoint_format, network=net.state_dict()), path)
+    restored = load_policy(path)
+    torch.testing.assert_close(net(x, prior), restored(x, prior))
+
+
+def test_replant_only_changes_future_reference_not_the_floating_robot():
+    from supermimic.badminton.g1_cycle_replant import Replant
+
+    hold = Replant.__new__(Replant)
+    ref = np.array([0.0, 0.1, 0.742, 1.0, *np.zeros(32)])
+    d = SimpleNamespace(qpos=ref.copy(), qvel=np.zeros(35), ctrl=np.ones(29))
+    d.qpos[0] = -0.12
+    p = SimpleNamespace(
+        free=4,
+        step=4,
+        d=d,
+        nom=np.tile(ref, (51, 1)),
+        translation=np.zeros(2),
+        u=np.ones((50, 29)),
+        K=np.ones((50, 29, 70)),
+        cap=0.6,
+        points=np.array([[1.0, 2.0, 1.2]]),
+        starts=np.array([[0.0, 0.1]]),
+        frame=None,
+    )
+    hold.soles = lambda q: np.tile(q[:3], (2, 1))
+
+    def project(q, w, targets, *args, **kw):
+        x = targets.copy()
+        x[:, -1, 2] = 0.10
+        x[1, -1, 2] = 0.742
+        return x, None, None
+
+    hold.sim = SimpleNamespace(shoot=project)
+    before = [q.copy() for q in (d.qpos, d.qvel, d.ctrl, p.u, p.K, p.nom)]
+    with pytest.raises(ValueError):
+        hold.apply(p, 3)
+    report = hold.apply(p, 4)
+    np.testing.assert_allclose(report["offset"], [-0.12, 0.0])
+    for observed, expected in zip((d.qpos, d.qvel, d.ctrl, p.u, p.K), before[:5], strict=True):
+        np.testing.assert_array_equal(observed, expected)
+    np.testing.assert_array_equal(p.nom[:4], before[-1][:4])
+    np.testing.assert_allclose(p.nom[4:, 0], -0.12)
+    np.testing.assert_allclose(p.world_points[0], [0.88, 2.0, 1.2])
+
+
+def test_terminal_correction_is_only_a_bounded_command_before_contact():
+    from supermimic.badminton.g1_cycle_rescue import (
+        apply,
+        available,
+        improves,
+        search,
+        verify,
+    )
+
+    d = SimpleNamespace(qpos=np.arange(36.0), qvel=np.arange(35.0))
+    p = SimpleNamespace(d=d, u=np.zeros((24, 29)))
+    start = np.zeros(17)
+    start[1] = 0.16
+    start[3] = 21.0
+    start[13] = 6.0
+    assert available(start)
+
+    def run(a):
+        y = np.tile(start, (len(a), 1))
+        y[:, 1] += 0.33 * a[:, 0]
+        return y
+
+    modes = np.zeros((14, 8, 29))
+    modes[0, :7, 21] = 0.02
+    probe = SimpleNamespace(run=run, modes=modes, goal=start[3:6])
+    r = search(probe, start)
+    assert improves(start, r["end"], r["loss"])
+    assert verify(probe, start, np.zeros((2, 14))) is None
+    delta = verify(probe, start, r["teacher"][None])
+    apply(p, 8, 15, probe, delta)
+    assert p.u[8:15, 21].max() < 0
+    assert np.count_nonzero(p.u) == 7
+    np.testing.assert_array_equal(p.d.qpos, np.arange(36.0))
+    np.testing.assert_array_equal(p.d.qvel, np.arange(35.0))
+    with pytest.raises(ValueError):
+        apply(p, 8, 15, probe, np.ones(14))
+
+
+def test_terminal_examples_validate_seed_ownership_before_training(tmp_path):
+    import json
+
+    from supermimic.badminton.g1_cycle_rescue import examples
+
+    cfg = dict(chunk=10, trials=10, window=7, seed=120)
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    path = tmp_path / "samples_000000.npz"
+    data = dict(
+        start=np.zeros((3, 17)),
+        end=np.zeros((3, 17)),
+        loss=np.zeros((3, 2)),
+        teacher=np.zeros((3, 14)),
+        features=np.zeros((3, 139)),
+        sensitivity=np.zeros((3, 8, 14)),
+    )
+    np.savez(path, seed=[120, 121, 122], **data)
+    _, window, n, mask, val = examples([tmp_path])
+    assert (window, n, mask.sum()) == (7, 10, 0)
+    assert val.tolist() == [True, False, False]
+    with pytest.raises(ValueError):
+        examples([tmp_path, tmp_path])
+    np.savez(path, seed=[120, 121, 130], **data)
+    with pytest.raises(ValueError):
+        examples([tmp_path])
+
+
+def test_landing_slots_follow_portable_contact_names_and_reject_silent_crossovers():
+    from supermimic.badminton.g1_cycle_material import associate
+
+    actors = [SimpleNamespace(calibration="/teacher/grip/controller.pt")]
+    assert associate(["bank/firm/controller.pt", "bank/grip/controller.pt"], actors) == {2: actors[0]}
+    with pytest.raises(ValueError, match="Missing"):
+        associate(["bank/firm/controller.pt"], actors)
+    with pytest.raises(ValueError, match="Duplicate"):
+        associate(["bank/grip/controller.pt"], actors * 2)
+    with pytest.raises(ValueError, match="Ambiguous"):
+        associate(["bank/grip/controller.pt", "export/grip/controller.pt"], actors)
+
+
+def test_native_foot_perturbation_cannot_reach_blind_preview_model():
+    from supermimic.badminton.g1_cycle_native import apply_material
+
+    m, d, w = build("left")
+    original = m.geom_friction[w.foot_capsules.ravel(), 0].copy()
+    p = SimpleNamespace(m=m, d=d, mot=w, hand="left", _stance_cache={})
+    args = SimpleNamespace(sole_friction=0.55, nominal_probe=True)
+    apply_material([p], args)
+    assert p.preview_model is not m
+    assert np.allclose(m.geom_friction[w.foot_capsules.ravel(), 0], 0.55)
+    assert np.array_equal(
+        p.preview_model.geom_friction[p.support_model[1].foot_capsules.ravel(), 0], original
+    )
+
+
+def test_tread_fit_modifies_targets_only_and_keeps_feedback():
+    from supermimic.badminton.g1_cycle_tread import adapt, fit, signature
+
+    rng = np.random.default_rng(992)
+    n = 151
+    b = dict(
+        q=rng.normal(0, 0.01, (n + 1, 36)),
+        v=rng.normal(0, 0.05, (n + 1, 35)),
+        ctrl=rng.normal(size=(n, 29)),
+        K=rng.normal(size=(n, 29, 70)),
+    )
+    before = b["ctrl"].copy()
+    u = rng.normal(0, 0.015, b["ctrl"].shape)
+    w = fit(b, u)
+    corrected = adapt(b, w)
+    assert np.max(abs(corrected["ctrl"] - before - u)) < 1.0e-4
+    assert np.array_equal(b["ctrl"], before)
+    for k in ["K", "q", "v"]:
+        assert corrected[k] is b[k]
+    assert signature(b) == signature(dict(b, q=b["q"].copy()))
+    assert signature(corrected) != signature(b)
+    with pytest.raises(ValueError):
+        adapt(b, np.full(w.shape, np.nan))
+    with pytest.raises(ValueError):
+        adapt(b, w[:-1])
+
+
+def test_extra_contact_layer_engages_only_the_inferred_surface(tmp_path):
+    from supermimic.badminton.g1_cycle_material import Books
+    from supermimic.badminton.g1_cycle_tread import approach, fit, install, signature
+
+    b = dict(q=np.zeros((4, 36)), v=np.zeros((4, 35)), ctrl=np.zeros((3, 29)), K=np.zeros((3, 29, 70)))
+    step = SimpleNamespace(name="step_short", commands=b)
+    surface = SimpleNamespace(profiles=[(0.020, 0.6), (0.020, 0.55), (0.012, 0.6)])
+    motor = SimpleNamespace(
+        hand="left", book=Books([b], [{}, {}]), names=["run"], steps=[step], surface_observer=surface
+    )
+    path = tmp_path / "heads.pt"
+    w = fit(b, np.ones_like(b["ctrl"]) * 0.08)
+    heads = {
+        key: dict(signature=signature(b), weights=torch.from_numpy(w), hand="left", step=key == step.name)
+        for key in ["run", step.name]
+    }
+    torch.save(dict(version="g1_tread_v1", calibration=(0.020, 0.55), heads=heads), path)
+    with pytest.raises(ValueError, match="duplicate"):
+        install([motor], [path, path])
+    assert not motor.book.layers[1]
+    install([motor], [path])
+    for j in (0, 1, 2, 0):
+        motor.book.selected = j
+        for ref in [motor.book[0], approach(motor, step)]:
+            assert np.allclose(ref["ctrl"], 0.08 if j == 1 else 0.0, atol=1.0e-5)
+            assert ref["K"] is b["K"]
+    assert not b["ctrl"].any()
+
+
+def test_duel_sampling_is_seeded_temperature_zero_replays_argmax_and_is_not_used_in_ppo():
+    from supermimic.badminton.g1_cycle_duel import Duel, DuelNet
+
+    logits = torch.tensor([0.35, 0.45, 0.20])
+    player = Duel(DuelNet(), temperature=0.56)
+
+    def sequence(seed):
+        player.reset(seed)
+        return [player.draw(logits) for _ in range(40)]
+
+    assert sequence(188) == sequence(188)
+    assert sequence(189) != sequence(188)
+    assert len(set(sequence(188))) == 3
+    player.temperature = 0.0
+    assert sequence(188) == [1] * 40
+    with pytest.raises(ValueError):
+        Duel(DuelNet(), temperature=-1.0)
+    with pytest.raises(ValueError):
+        Duel(DuelNet(), collect=True, temperature=0.56)
+
+
+def test_lunge_support_target_uses_completed_braking_not_free_base_relocation():
+    from supermimic.badminton.g1_cycle_settle import anchors
+
+    q = np.zeros(36)
+    q[:3] = [1.60, -0.46, 0.755]
+    v = np.zeros(35)
+    v[:2] = [0.2, -0.05]
+    rest = np.array([1.80, -0.42])
+    soles = np.array([[-0.21, -0.05], [-0.18, -0.04]])
+    copy = q.copy()
+    variants = anchors(q, v, rest, soles)
+    assert np.allclose(variants[0], 0.0)
+    assert np.linalg.norm(variants, axis=1).max() <= 0.270001
+    assert np.min(np.linalg.norm(variants - soles.mean(0), axis=1)) < 0.001
+    assert np.array_equal(q, copy)
+    assert not anchors(q, np.zeros_like(v), q[:2], soles * 0.0).any()
+    with pytest.raises(ValueError):
+        anchors(q, np.ones_like(v) * np.nan, rest, soles)
+
+
+def test_running_continuation_needs_a_complete_integrated_prefix(monkeypatch):
+    from supermimic.badminton import g1_cycle_paths as paths
+    from supermimic.badminton import g1_ddp
+
+    n = 105
+    original = np.zeros((n + 1, 71))
+    feedback = np.zeros((n, 29, 70))
+    commands = np.zeros((n, 29))
+    seed = SimpleNamespace(X=original, U=commands, model=object(), d=object(), t=np.arange(n + 1) * 0.01)
+    data = dict(q=np.ones((n + 1, 36)), v=np.full((n + 1, 35), 0.2), ctrl=np.ones((n, 29)), K=feedback + 1.0)
+
+    def solve(obj, **kwargs):
+        assert kwargs["carry"] and kwargs["use_bridge"]
+        assert kwargs["commit"] < kwargs["horizon"]
+        assert np.allclose(obj.X[0], initial)
+        return data, [{"cost": 1}]
+
+    initial = np.ones(71)
+    monkeypatch.setattr(g1_ddp, "run", solve)
+    revised, gain, details = paths.continue_run(seed, feedback, initial, np.zeros((n + 1, 8)), 58, 3)
+    assert not np.any(seed.X) and not np.any(seed.U)
+    assert gain is data["K"] and np.allclose(revised.X[1:, 36:], 0.2)
+    assert revised.U is data["ctrl"] and details["complete"]
+    data["ctrl"] = data["ctrl"][:-1]
+    revised, gain, details = paths.continue_run(seed, feedback, initial, np.zeros((n + 1, 8)), 58, 3)
+    assert revised is seed and gain is feedback and not details["complete"]
+    with pytest.raises(ValueError):
+        paths.continue_run(seed, feedback, initial, np.zeros((n + 1, 8)), 5, 3)
+
+
+def test_action_outcome_scorer_is_causal_and_can_be_restored(tmp_path):
+    from supermimic.badminton.g1_cycle_duel import load_policy
+    from supermimic.badminton.g1_cycle_forecast import (
+        ActionForecast,
+        geometry,
+        history_cost,
+    )
+    from supermimic.badminton.g1_cycle_history import LABELS, RallyMemory, expand
+
+    v = np.zeros((6, 40), dtype=np.float32)
+    v[:, 0] = 1.0
+    v[:, 1] = -1.0
+    v[:, 3] = 0.84
+    v[:, 5] = -0.6
+    v[:, 7] = 0.86
+    v[:, 12] = 0.4
+    v[:, 21] = 0.46
+    v[:, 22] = np.linspace(0.5, 0.84, len(v))
+    v[:, 24] = 1.1
+    no_past = torch.from_numpy(expand(v, []))
+    old = torch.from_numpy(expand(v, [v[0], v[0]]))
+    assert history_cost(no_past).eq(0).all()
+    assert history_cost(old)[0] > history_cost(old)[-1]
+    assert torch.isfinite(geometry(old)).all()
+    model = ActionForecast().eval()
+    assert isinstance(model, RallyMemory)
+    prior = torch.randn(6)
+    probs = model.probabilities(old)
+    assert probs.shape == (6, len(LABELS)) and torch.all((probs >= 0) & (probs <= 1))
+    a = model(old, prior)[0]
+    b = model(old[None], prior[None])[0]
+    torch.testing.assert_close(a, b[0])
+    assert all(not p.requires_grad for p in model.estimators.parameters())
+    assert any(p.requires_grad for p in model.actor.parameters())
+    padded = model(old, torch.tensor([0.0, 1.0, -torch.inf, 2.0, 0.0, 0.0]))[0]
+    assert padded[2].isneginf() and torch.isfinite(padded.softmax(-1)).all()
+    ck = tmp_path / "student.pt"
+    torch.save(dict(format=model.checkpoint_format, network=model.state_dict()), ck)
+    torch.testing.assert_close(a, load_policy(ck)(old, prior)[0])
+
+
+def test_action_outcome_targets_ignore_missing_labels_and_group_identical_launches():
+    from supermimic.badminton.g1_cycle_forecast import masked_loss, partition
+
+    x = torch.tensor([[0.5, -0.7, 3.0], [0.2, 0.9, -1.0]], requires_grad=True)
+    y = torch.tensor([[1.0, 0.0, -1.0], [0.0, 0.7, 1.0]])
+    masked_loss(x, y).backward()
+    assert x.grad[0, 2] == 0 and (x.grad[1].abs() > 0).all()
+    ids = np.repeat(np.arange(160), 4)
+    sample = partition(ids, 17)
+    assert set(sample) == {0, 1, 2}
+    assert np.all(sample.reshape(-1, 4) == sample.reshape(-1, 4)[:, :1])
+
+
+def test_movement_return_breaks_reward_loop_and_rewards_natural_bilateral_jumps():
+    from supermimic.badminton.g1_cycle_history import rewards
+
+    row = dict(
+        decisions=[dict(side=i % 2, shot=f"same-motion-alias-{i}") for i in range(12)],
+        cycles=[
+            dict(
+                side=i % 2,
+                legal=True,
+                root_at_hit=[-3.0 + 6 * (i % 2), 0.0, 0.8],
+                stable=True,
+                approach_m=0.18,
+                bilateral_cycle=False,
+            )
+            for i in range(12)
+        ],
+        winner=None,
+        stable=True,
+        side_ok=[True, True],
+        fault="end",
+    )
+    before, _ = rewards(row, 1.5, 1.45, 1.0)
+    after, labels = rewards(row, 1.5, 1.45, 1.0, movement_return=True)
+    assert 0 <= after[4] < 0.25 and before[4] > 3.0
+    assert (labels[11][5:9] == -1).all()
+    row["cycles"][10].update(approach_m=1.4, bilateral_cycle=True)
+    row["cycles"][11].update(approach_m=1.0, bilateral_cycle=True)
+    active, _ = rewards(row, 1.5, 1.45, 1.0, movement_return=True)
+    assert active[9] > after[9] + 1 and active[10] > after[10] + 2
+    row.update(winner=0, fault="ground")
+    good, _ = rewards(row, 1.5, 1.45, 1.0, movement_return=True)
+    row.update(stable=False, side_ok=[True, False])
+    fall, _ = rewards(row, 1.5, 1.45, 1.0, movement_return=True)
+    assert good[10] > fall[10] > active[10]
+    assert good[11] > fall[11] + 1.8
+
+
+def test_flight_samples_match_scalar_resolve_and_invalidate_at_each_hit():
+    from supermimic.badminton.g1_cycle_ball import FlightSamples
+    from supermimic.badminton.video_pair import Air
+
+    dt = 0.0005
+    sampler = FlightSamples(dt, chunk=59)
+    first = Air(0.0, [-4.0, 1.0, 1.5], [16.0, -0.1, 10.0])
+    second = Air(0.07845, first.state(0.07845)[:3], [-24.0, 2.0, 3.0])
+    for k in range(320):
+        arc = first if k < 157 else second
+        t = k * dt
+        np.testing.assert_array_equal(sampler.at(arc, k, t), arc.state(t))
+    time = 319 * dt - 1.8e-4
+    np.testing.assert_array_equal(sampler.at(second, 319, time), second.state(time))
+    k = round(second.end / dt)
+    if k * dt > second.end:
+        k -= 1
+    np.testing.assert_array_equal(sampler.at(second, k, k * dt), second.state(k * dt))
+    np.testing.assert_array_equal(sampler.at(first, 1, dt), first.state(dt))
+
+
+def test_contact_audit_matches_slow_reference_without_writing_physics():
+    from types import SimpleNamespace
+
+    import mujoco
+
+    from supermimic.badminton.g1_cycle_contacts import ContactAudit
+    from supermimic.badminton.g1_rally import nonfoot_floor
+    from supermimic.badminton.mimic_motor import MotorMap
+
+    xml = (
+        '<mujoco><worldbody><geom name="floor" type="plane" size="1 1 .1"/>'
+        + "".join(
+            f'<body pos="{x} 0 {h}"><freejoint/><geom name="part{i}" size=".1" type="sphere"/></body>'
+            for i, (x, h) in enumerate([(-0.4, 0.095), (0, 0.08), (0.4, 0.09), (0.58, 0.14)])
+        )
+        + "</worldbody></mujoco>"
+    )
+    m = mujoco.MjModel.from_xml_string(xml)
+    d = mujoco.MjData(m)
+    feet = np.array([[1], [2]])
+    mot = SimpleNamespace(foot_capsules=feet, model=m)
+    meter = ContactAudit(m, feet)
+    for i in range(35):
+        mujoco.mj_step(m, d)
+        before = [v.copy() for v in (d.qpos, d.qvel, d.qacc, d.efc_force)]
+        expected = MotorMap.loads(mot, d)
+        name, gap = nonfoot_floor(m, d, 0, {1, 2})
+        depth, e = max([(-c.dist, tuple(c.geom)) for c in d.contact if 0 not in c.geom] + [(0.0, None)])
+        loads, observed, penetration, pair = meter.measure(d)
+        np.testing.assert_array_equal(loads, expected)
+        assert observed == gap and penetration == depth
+        assert meter.floor_contact(d) == (name, gap)
+        assert pair == e
+        if i == 0:
+            assert expected.sum() > 0 and gap > 0 and depth > 0
+        for v, w in zip(before, (d.qpos, d.qvel, d.qacc, d.efc_force), strict=True):
+            np.testing.assert_array_equal(v, w)
+
+
+def test_landing_exploration_pairs_share_initial_measurements_not_trajectories():
+    from supermimic.badminton.g1_cycle_recovery import explore, initial_states
+
+    class Pool:
+        calls = []
+
+        def sample(self, training, n, seed):
+            self.calls.append((training, n, seed))
+            return {
+                "seed": torch.arange(n),
+                "v": torch.ones(n, 35),
+                "bias": torch.zeros(n, 29),
+                "response": torch.full((n,), 0.01),
+            }
+
+    pool = Pool()
+    sample = initial_states(pool, True, 12, 17, 0.61, True)
+    assert pool.calls[-1] == (True, 6, 17)
+    for arr in sample.values():
+        torch.testing.assert_close(arr[:6], arr[6:])
+    sample["v"][0, 1] += 2
+    assert sample["v"][6, 1] != sample["v"][0, 1]
+    mu = torch.randn(12, 29)
+    sigma = torch.rand(29) * 0.19
+    raw = explore(mu, sigma, True)
+    torch.testing.assert_close((raw - mu)[:6], -(raw - mu)[6:])
+    assert torch.std(raw - mu) > 0.001
+    valid = initial_states(pool, False, 11, 16, 0.61, True)
+    assert pool.calls[-1] == (False, 11, 16) and valid["seed"].unique().numel() == 11
+    assert torch.all(valid["v"] == 1.0)
+    with pytest.raises(ValueError):
+        initial_states(pool, True, 11, 17, 0.61, True)
+    with pytest.raises(ValueError):
+        explore(mu[:11], sigma, True)
+
+
+def test_braking_reward_is_relative_to_reference_and_prioritizes_converging_landings():
+    from supermimic.badminton.g1_cycle_recovery import braking_score
+
+    q = torch.zeros(4, 36)
+    q[:, 2] = 0.75
+    q[:, 3] = 1.0
+    ref = q.clone()
+    q[:, 0] += 1.7
+    ref[:, 0] += 1.7
+    q[1:, 0] += 0.105
+    v = torch.zeros(4, 35)
+    vref = v.clone()
+    v[:, 0] += 2.0
+    vref[:, 0] += 2.0
+    v[1, 0] -= 0.36
+    v[2, 0] += 0.36
+    q[3, 4] = 0.3
+    out = braking_score(q, v, ref, vref)
+    assert out.shape == (4,) and torch.isfinite(out).all()
+    assert out[0] == 1.0 and out[0] > out[1] > out[2] > out[3] >= 0.0
+    for val in (v, vref):
+        val[:, 0] *= 0
+    q[1, 0] = ref[1, 0]
+    assert braking_score(q, v, ref, vref)[1] == 1.0
+
+
+def test_stride_features_use_relative_motion_of_both_phases_without_court_displacement():
+    from supermimic.badminton.g1_cycle_stride import descriptor, inputs
+
+    q = np.zeros((7, 36))
+    q[:, 0] = np.array([0, 0.4, 0.71, 0.81, 0.93, 1.0, 1.1]) + 6.0
+    q[:, 2] = 0.78
+    v = np.zeros((7, 35))
+    v[:, 0] = [1.0, 2.16, 1.3, 2.5, 2.9, 2.6, 2.3]
+    v[:, 2] = [0.0, 0.0, 1.68, 0.5, 0.1, -1.0, 0.0]
+    soles = np.array(
+        [[0.0, 0.0], [0.08, 0.0], [0.13, 0.15], [0.21, 0.19], [0.1, 0.08], [0.05, 0.0], [0.0, 0.0]]
+    )
+    meta = descriptor(q, v, soles, 3)
+    np.testing.assert_allclose(meta[:3], [0.71, 0.0, 2.16], atol=1e-6)
+    np.testing.assert_allclose(meta, descriptor(q - np.r_[3.0, 7.0, np.zeros(34)], v, soles, 3), atol=1e-6)
+    table = {
+        "body": torch.tensor(np.stack([meta, np.zeros_like(meta)]), dtype=torch.float32),
+        "steps": torch.tensor(
+            [[1.0, 0.35, 0.0, 0.4, 2.25], [1.0, -0.35, 0.0, 0.4, 1.25], [-1.0, 0.35, 0.0, 0.4, 2.8]]
+        ),
+    }
+    x = torch.zeros(5, 38)
+    x[:, 0] = 1.0
+    x[0, 29], x[1, 29], x[2, 29], x[3, 29] = 0.35, -0.35, 0.35, 0.40
+    x[2, 0] = -1.0
+    x[:4, 37] = 0.4
+    z = inputs(x, torch.zeros(5, dtype=torch.long), table)
+    torch.testing.assert_close(z[:, 0], torch.tensor([1.06, 0.36, 1.06, 1.11, 0.71]))
+    torch.testing.assert_close(z[:, 1], torch.tensor([2.25, 2.16, 2.8, 2.16, 2.16]))
+    sent = inputs(x, torch.ones(5, dtype=torch.long), table)
+    assert torch.isfinite(sent).all()
+    x[:, 32:37] += 3
+    torch.testing.assert_close(z, inputs(x, torch.zeros(5, dtype=torch.long), table))
+
+
+def test_stride_descriptor_handles_grounded_impact_and_labels_only_prior_motion():
+    from supermimic.badminton.g1_cycle_stride import descriptor
+
+    q = np.zeros((5, 36))
+    q[:, 0] = np.arange(5) * 0.021
+    v = np.zeros((5, 35))
+    v[:, 0] = [0.24, 0.3, 0.4, 0.72, 4.0]
+    grounded = np.zeros((5, 2))
+    a = descriptor(q, v, grounded, 3)
+    assert a[0] == pytest.approx(0.063) and a[2] == pytest.approx(0.72)
+    assert np.isfinite(a).all()
+    with pytest.raises(ValueError):
+        descriptor(q, v, grounded, 5)
+
+
+def test_rank_loads_compressed_branches_without_changing_training_labels(tmp_path):
+    import gzip
+    import json
+
+    from supermimic.badminton.g1_cycle_rank import TARGETS, read_samples
+
+    row = dict(
+        seed=613751,
+        chosen="smash_left",
+        decision_x=list(np.arange(38, dtype=float)),
+        self_penetration_m=0.003,
+        max_joint_excess_rad=0.1,
+    )
+    row.update(dict.fromkeys(TARGETS[:4], True))
+    with gzip.open(tmp_path / "outcomes_000000.jsonl.gz", "wt") as h:
+        h.write(json.dumps(row) + "\n")
+    (tmp_path / "outcomes_000001.jsonl").write_text(json.dumps(dict(row, seed=613752)) + "\n")
+    s, k, x, y = read_samples([tmp_path])
+    assert list(s) == [613751, 613752]
+    assert list(k) == ["smash_left"] * 2
+    np.testing.assert_array_equal(x[0], x[1])
+    np.testing.assert_array_equal(y[0], y[1])
+    np.testing.assert_array_equal(y[0][-4:], [0, 0, 0, 1])
+
+
+def test_chain_labels_do_not_cross_a_launch_or_repeated_replica_and_mask_short_trials():
+    from supermimic.badminton.g1_cycle_forecast import extended_labels
+
+    # Same launch, two independent executions followed by a censored game.
+    outcomes = np.zeros((8, 11), dtype="f")
+    outcomes[:, 0:2] = 1.0
+    outcomes[[0, 1, 2, 4, 6], 5] = 1.0
+    outcomes[[1, 3, 4, 5, 7], 2:4] = 1.0
+    outcomes[6:, 10] = -1.0
+    seeds = np.array([11] * 6 + [20] * 2)
+    replicas = np.array([0] * 4 + [1] * 2 + [0] * 2)
+    side = np.array([0, 1, 0, 1, 0, 1, 0, 1])
+    y = extended_labels(outcomes, seeds, replicas, side)
+    np.testing.assert_array_equal(y[:, :11], outcomes)
+    assert y.shape == (8, 16)
+    # Reply to a jump, two runners, two jumpers, moving return, consecutive legal strokes.
+    np.testing.assert_array_equal(y[0, 11:], [1.0, 0.0, 0.0, 1.0, 1.0])
+    np.testing.assert_array_equal(y[3, 11:], [0.0, 0.0, 0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(y[4, 11:], [1.0, 1.0, 1.0, 1.0, 0.0])
+    assert y[6, 14] == 1.0 and y[6, 11] == y[6, 12] == y[6, 13] == y[6, 15] == -1.0
+    assert np.all(y[-1, 11:] == -1.0)
+    with pytest.raises(ValueError):
+        extended_labels(outcomes, seeds, replicas, side * 0)
+
+
+def test_chain_outcome_actor_zero_bias_load_priors_and_multiaction_mask(tmp_path):
+    from supermimic.badminton.g1_cycle_duel import load_policy
+    from supermimic.badminton.g1_cycle_forecast import ChainForecast
+
+    net = ChainForecast().eval()
+    net.gain.zero_()
+    net.repeat_cost.zero_()
+    x = torch.randn(3, 8, 64)
+    p = torch.randn(3, 8)
+    p[:, 6:] = -torch.inf
+    with torch.no_grad():
+        torch.testing.assert_close(net(x, p)[0], net.base(x[..., :40], p)[0])
+        net.gain.fill_(1.35)
+        out = net(x, p)[0]
+        assert out.shape == (3, 8) and torch.isfinite(out[:, :6]).all() and (-out[:, 6:]).isposinf().all()
+        assert net.probabilities(x).shape == (3, 8, 16)
+        file = tmp_path / "chain.pt"
+        torch.save(dict(format=net.checkpoint_format, network=net.state_dict()), file)
+        restored = load_policy(file)
+        torch.testing.assert_close(restored(x, p)[0], out)
+
+
+def test_shared_response_banks_resolve_relative_parentage_without_copying_parameters(tmp_path):
+    import json
+
+    from supermimic.badminton.g1_cycle_banks import compose, read_laws
+    from supermimic.badminton.g1_cycle_reach import Response
+
+    root = tmp_path / "family"
+    first = root / "base"
+    second = root / "child"
+    third = root / "extra"
+    for f in (first, second, third):
+        f.mkdir(parents=True)
+    files = [d / "response.npz" for d in (first, second, third)]
+    for i, f in enumerate(files):
+        np.savez(
+            f,
+            combined=False,
+            config="measurement",
+            **{f"shot{i}_left_law": np.arange(7) + i, f"shot{i}_left_endpoint": np.arange(3)},
+        )
+    b = second / "response.json"
+    c = third / "response.json"
+    compose(b, files[:2], {"shot1_left": "shot0_left"})
+    compose(c, [b, files[2]], {"shot2_left": "shot1_left"})
+    assert c.stat().st_size < 512
+    assert not any(str(tmp_path) in s for s in json.loads(c.read_text())["banks"])
+    relocated = tmp_path / "moved"
+    root.rename(relocated)
+    c = relocated / "extra" / "response.json"
+    out = Response(c, 1.0).law
+    assert not out["combined"] and out["shot1_left_parent"] == "shot0_left"
+    for i in range(3):
+        np.testing.assert_array_equal(out[f"shot{i}_left_law"], np.arange(7) + i)
+    with read_laws(c) as d:
+        assert d["shot2_left_parent"] == "shot1_left" and "config" not in d
+    with read_laws(relocated / "base" / "response.npz") as d:
+        assert d["config"] == "measurement"
+
+
+def test_reject_duplicate_incompatible_or_external_response_parameters(tmp_path):
+    import json
+
+    from supermimic.badminton.g1_cycle_banks import compose, read_laws
+    from supermimic.badminton.g1_cycle_bundle import VERSION, check, digest
+
+    p = tmp_path / "first.npz"
+    q = tmp_path / "other.npz"
+    np.savez(p, a_left_law=np.zeros(4), combined=False)
+    np.savez(q, a_left_law=np.zeros(4), combined=False)
+    out = tmp_path / "response.json"
+    with pytest.raises(ValueError):
+        compose(out, [p, q])
+    with pytest.raises(ValueError):
+        compose(out, [p], {"a_left": "b_left"})
+    np.savez(q, b_left_law=np.zeros(4), combined=True)
+    with pytest.raises(ValueError):
+        compose(out, [p, q])
+    compose(out, [p])
+    root = tmp_path / "detached"
+    root.mkdir()
+    z = root / "response.json"
+    cfg = json.loads(out.read_text())
+    cfg["banks"] = ["../first.npz"]
+    z.write_text(json.dumps(cfg))
+    (root / "bundle.json").write_text(json.dumps(dict(format=VERSION, files={"response.json": digest(z)})))
+    with pytest.raises(ValueError):
+        check(root)
+    cfg["banks"] = [str(p)]
+    z.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError):
+        with read_laws(z):
+            pass
+
+
+@pytest.mark.parametrize("steps", [1, 7, 14, 32, 40])
+def test_batched_inverse_flight_keeps_the_same_numerical_integrator(steps):
+    from supermimic.badminton import g1_cycle_rk as fast
+    from supermimic.badminton import video_flight as ref
+
+    rng = np.random.default_rng(612)
+    v = rng.uniform(-15.0, 15.0, (9, 5, 3))[::2, ::-1]
+    t = rng.uniform(0.002, 0.17, (5, 1))
+    k = rng.uniform(0.15, 0.28, (5, 1))
+    assert fast.kernel() is not None
+    for args in ((v, t, k), (v[0], 0.07, k[:, 0]), (v[0, 0], 0.042, 0.23), (v[0, 0], t, k), (v[0], t, 0.22)):
+        got = fast.flight(*args, steps=steps)
+        want = ref.flight(*args, steps=steps)
+        for a, b in zip(got, want, strict=True):
+            np.testing.assert_array_equal(a, b)
+
+
+def test_inverse_flight_root_search_is_unchanged_and_has_a_reference_fallback(monkeypatch):
+    from supermimic.badminton import g1_cycle_rk as fast
+    from supermimic.badminton import video_flight as ref
+
+    delta = np.array([[7.0, 0.72, -0.18], [-5.9, -0.21, 1.66], [7.65, 0.37, 0.59]])
+    t = np.array([0.68, 1.95, 1.02])
+    goal = ref.shoot(delta, t, steps=32)
+    np.testing.assert_array_equal(fast.shoot(delta, t, steps=32), goal)
+    np.testing.assert_array_equal(fast.shoot(delta[0], t[0], steps=32), ref.shoot(delta[0], t[0], steps=32))
+    monkeypatch.setattr(fast, "kernel", lambda: None)
+    np.testing.assert_array_equal(fast.shoot(delta, t, steps=32), goal)
+    with pytest.raises(ValueError):
+        fast.shoot(delta, -0.1)
+
+
+def test_material_margin_changes_choice_only_for_recognized_floor_and_includes_steps():
+    from supermimic.badminton.g1_cycle_tread import confidence, route_margin
+
+    report = dict(stand=3, success=3, drift=0.02, joint=0.06)
+    high = confidence(report, 3)
+    low = confidence(dict(report, stand=0, success=0, drift=1.3), 3)
+    assert low < high and 0 <= low <= high <= 1
+    agent = SimpleNamespace(
+        names=["bad", "good"],
+        book=SimpleNamespace(selected=0),
+        tread_risk=0.65,
+        tread_reliability={1: {"bad": low, "good": high, "slips": low, "stable": high}},
+    )
+    ii = np.array([0, 1, 1, 1])
+    js = np.array([0, 0, 1, 2])
+    steps = [None, SimpleNamespace(name="slips"), SimpleNamespace(name="stable")]
+    for k in (0, 2):
+        agent.book.selected = k
+        assert not np.any(route_margin(agent, ii, js, steps))
+    agent.book.selected = 1
+    a = route_margin(agent, ii, js, steps)
+    assert a.shape == (4,) and a[0] > a[1] and a[2] > a[3] >= a[1]
+    assert (a >= 0.0).all() and a.max() <= 0.65
+    agent.tread_risk = 0.0
+    assert not np.any(route_margin(agent, ii, js, steps))
+    with pytest.raises(ValueError):
+        confidence(dict(report, success=4), 3)
+
+
+def test_early_recovery_books_only_new_commands_after_assessed_landing_and_respects_side():
+    from supermimic.badminton.g1_cycle_cover import apply, plan
+    from supermimic.badminton.g1_cycle_route import Step
+
+    n = 165
+    current = np.array([-3.50, -0.84])
+
+    def foot(name, duration, offset):
+        q = np.zeros((duration + 1, 36))
+        q[:, :2] = np.linspace([0.0, 0.0], offset, duration + 1)
+        ctrl = np.full((duration, 29), 0.08)
+        b = dict(q=q, v=np.zeros((duration + 1, 35)), ctrl=ctrl, K=np.zeros((duration, 29, 70)))
+        return Step(name, np.array(offset), b, np.zeros(2))
+
+    steps = [foot("out", 30, [0.0, -0.40]), foot("in", 30, [0.0, 0.42]), foot("late", 65, [0.0, 0.75])]
+    choice = plan(current, np.array([-3.5, 0.0]), steps, 0.47)
+    assert choice.name == "in"
+    assert plan(current, current, steps, 0.55) is None
+    assert plan(current, np.array([-3.5, 0.5]), steps, 0.28) is None
+    nom = np.zeros((n + 1, 36))
+    nom[:, :2] = current
+    d = SimpleNamespace(qpos=nom[0].copy(), qvel=np.zeros(35))
+    p = SimpleNamespace(
+        active=True,
+        step=97,
+        free=47,
+        in_play=True,
+        stance=current.copy(),
+        latest={"shot": "lob", "free": 0.47, "displacement": np.zeros(2)},
+        translation=np.zeros(2),
+        frame=None,
+        nom=nom,
+        speed=np.zeros((n + 1, 35)),
+        K=np.zeros((n, 29, 70)),
+        u=np.zeros((n, 29)),
+        d=d,
+        starts=np.array([current]),
+        points=np.array([[-3.2, 0.1, 0.75]]),
+        relative_starts=True,
+    )
+    initial = p.d.qpos.copy()
+    apply(p, choice)
+    assert p.free == 127 and p.step == 97 and p.latest["free"] == 0.47 and not p.active
+    assert not p.u[:97].any() and not p.u[127:].any() and np.allclose(p.u[97:127], 0.08)
+    np.testing.assert_array_equal(p.d.qpos, initial)
+    np.testing.assert_array_equal(p.latest["displacement"], np.zeros(2))
+    np.testing.assert_array_equal(p.nom[:97, :2], np.broadcast_to(current, (97, 2)))
+    np.testing.assert_allclose(p.translation, choice.offset)
+    np.testing.assert_allclose(p.nom[-1, :2], current + choice.offset)
+    np.testing.assert_allclose(p.world_starts[0], current + choice.offset)
+    with pytest.raises(ValueError):
+        apply(p, choice)
+
+
+def test_early_recovery_never_acts_on_receivers_or_after_end_of_rally():
+    from supermimic.badminton.g1_cycle_cover import consider
+
+    p = SimpleNamespace(cover_gain=1.0, in_play=False)
+    assert not consider(p, 103)
+    p.in_play = True
+    p.step = 103
+    p.free = 54
+    p.latest = dict(free=0.54)
+    assert not consider(p, 103)
+    p.free = 53
+    p.latest = {"free": 0.53, "cover": {}}
+    assert not consider(p, 103)
+
+
+def test_court_credit_counts_measured_lateral_progress_once_and_debits_each_motor():
+    from supermimic.badminton.g1_cycle_history import court_credit
+
+    def hit(side, y, *, run=0.9, stable=True):
+        return dict(
+            side=side,
+            planned=True,
+            legal=True,
+            stable=stable,
+            approach_m=run,
+            root_at_launch=[3.0, y, 0.65],
+            root_at_hit=[0.0, 0.0, 0.0],
+        )
+
+    audit = dict(joint_excess_rad=0.01, self_depth_m=0.0, ground_depth_m=0.01)
+    row = dict(
+        cycles=[
+            hit(0, 0.0),
+            hit(1, 0.0),
+            hit(0, 1.2),
+            hit(1, 1.0),
+            hit(0, 1.2),
+            hit(1, 4.0, run=0.5),
+            hit(0, -2.0, stable=False),
+            hit(1, -3.0),
+        ],
+        motor_audit=[audit, dict(audit, joint_excess_rad=0.189)],
+    )
+    g, cost = court_credit(row)
+    assert np.allclose([g[2], g[3], g[4], g[7]], [2.16, 3.3, 0.0, 1.38])
+    assert 5 not in g and 6 not in g
+    assert np.allclose(cost, [0.0, 0.7])
+    row["motor_audit"][0]["self_depth_m"] = np.nan
+    with pytest.raises(ValueError):
+        court_credit(row)
+
+
+def test_ppo_compact_log_uses_only_executed_features_and_keeps_action_ids(tmp_path):
+    from supermimic.badminton.g1_cycle_arena import logged_proposals
+    from supermimic.badminton.g1_cycle_forecast import dataset
+    from supermimic.badminton.g1_cycle_history import LABELS, RallyMemory
+
+    rng = np.random.default_rng(42)
+    state = rng.normal(size=(3, 4, RallyMemory.width)).astype("f")
+    prior = np.zeros(state.shape[:2], dtype="f")
+    prior[0, 2:] = -np.inf
+    action = np.array([1, 0, 3])
+    files = []
+    for small in [False, True]:
+        payload = logged_proposals(state, prior, action, small)
+        path = tmp_path / f"batch_{int(small)}.npz"
+        np.savez_compressed(
+            path,
+            **payload,
+            chosen=action,
+            seed=np.array([1, 1, 2]),
+            outcomes=np.zeros((3, len(LABELS))),
+            replica=np.zeros(3),
+            side=np.array([0, 1, 0]),
+        )
+        files.append(path)
+    for full, small in zip(dataset(files[:1], chain=True), dataset(files[1:], chain=True), strict=True):
+        np.testing.assert_array_equal(full, small)
+    with np.load(files[1]) as data:
+        broken = dict(data)
+    broken["chosen"][0] = 2
+    bad = tmp_path / "bad.npz"
+    np.savez_compressed(bad, **broken)
+    with pytest.raises(ValueError):
+        dataset([bad])
+
+
+def test_error_gated_landing_is_bit_identical_at_rest_and_uses_only_current_sensors():
+    from supermimic.badminton.g1_cycle_recovery import correction_weight, overlay
+    from supermimic.badminton.g1_cycle_rl import LandingCourse
+
+    x = torch.zeros(5, 195)
+    anchor, raw = torch.randn(5, 29), torch.full((5, 29), 20.0)
+    x[0, 41:] = 4.0
+    x[1, 0], x[1, 35] = 1.8, -0.9
+    x[2, 0] = 4.3
+    x[3, 4] = 3.0
+    x[4, 38] = 3.1
+    gain = 3.2
+    a = overlay(x, anchor, raw, gain)
+    assert torch.equal(a[:2], anchor[:2].tanh())
+    assert torch.equal(correction_weight(x).flatten(), torch.tensor([0.0, 0.0, 1.0, 1.0, 1.0]))
+    scale = torch.tensor([gain] * 12 + [gain * 0.68] * 3 + [gain * 0.22] * 14)
+    torch.testing.assert_close(a[2:] - anchor[2:].tanh(), scale.expand(3, -1))
+    # The same sampled raw action is used for log probability before and after motor projection.
+    course = LandingCourse.__new__(LandingCourse)
+    course.correction = None
+    assert torch.equal(course.motor_action(raw), raw.tanh())
+    course.correction = a
+    assert torch.equal(course.motor_action(raw), a)
+    with pytest.raises(ValueError):
+        overlay(x, anchor, raw, 4.1)
+
+
+def test_landing_overlay_validates_anchor_and_preserves_it_on_initialization(tmp_path):
+    from supermimic.badminton.g1_cycle_recovery import (
+        initialize_correction,
+        overlay,
+        policy_id,
+    )
+    from supermimic.badminton.g1_cycle_rl import Actor, Landing
+
+    policy, control = Actor(195, 32, 0.1), Actor(195, 32, 0.1)
+    optimizer = torch.optim.AdamW(policy.parameters())
+    x = torch.randn(5, 195)
+    policy.actor(x).sum().backward()
+    optimizer.step()
+    assert policy.actor[-1].weight in optimizer.state
+    initialize_correction(policy, optimizer)
+    assert policy.actor[-1].weight not in optimizer.state and policy.actor[0].weight in optimizer.state
+    expected = control.actor(x)
+    assert torch.equal(overlay(x, expected, policy.actor(x), 3.2), expected.tanh())
+    cfg = dict(
+        keys=["trial_left"],
+        frozen_prefix="anchor.pt",
+        landing_lag=9,
+        repeat=4,
+        strength=1.28,
+        width=195,
+        hidden=32,
+        std=0.1,
+        correction_gain=3.2,
+    )
+    path = tmp_path / "policy.pt"
+    torch.save(dict(actor=policy.state_dict(), prefix_actor_id=policy_id(control.actor), config=cfg), path)
+    lnd = Landing(path, 4, 1.28, base=control)
+    assert torch.equal(lnd.policy.actor(x), policy.actor(x))
+    with pytest.raises(ValueError):
+        Landing(path, 4, 1.28, base=policy)
+    with pytest.raises(ValueError):
+        Landing(path, 4, 1.28)
+
+
+def test_off_ball_features_ignore_future_receive_and_report_only_pre_action_quantities():
+    from supermimic.badminton.g1_cycle_cover_fit import features, rotation
+
+    prev = dict(
+        free=1.8, impact=1.3, predicted=[-2.0, 0.3, 1.7, -1.0, 0.0, -4.0], requested=[11.0, -1.0, 12.0]
+    )
+    steps = np.array([[0.0, 0.0], [0.21, 0.21]])
+    xy = np.array([-3.7, 0.4])
+    projection = np.array([5.4, 0.2, 2.2, 3.1])
+    times = np.array([0.0, 0.43])
+    x = features(prev, projection, xy, 0, 0.04, steps, times)
+    z = features(
+        dict(
+            prev,
+            state=np.full(6, np.nan),
+            cover={"estimated_gain": np.nan},
+            recovery="bad",
+            opponent_action=76,
+        ),
+        projection,
+        xy,
+        0,
+        0.04,
+        steps,
+        times,
+    )
+    assert np.array_equal(x, z) and len(x) == 2
+    assert not np.array_equal(x[0], x[1])
+    assert np.allclose(rotation(np.pi / 2) @ np.array([1.0, 0.0]), [0.0, 1.0])
+    with pytest.raises(ValueError):
+        features(prev, projection, xy, 0, 0.04, steps, -times)
+
+
+def test_cover_step_decision_changes_only_scheduled_motor_targets(monkeypatch):
+    from supermimic.badminton import g1_cycle_cover as cover
+
+    q = np.array([3.83, 0.23, 0.73, 1.0, 0.0, 0.0, 0.0])
+    physical = SimpleNamespace(qpos=q, qvel=np.zeros(35))
+    step = SimpleNamespace(ticks=40, name="test")
+    prev = dict(
+        shot="smart",
+        free=1.8,
+        impact=1.3,
+        predicted=[2.0, 0.3, 1.7, 1.0, 0.0, -4.0],
+        requested=[-11.0, -1.0, 18.0],
+    )
+    actions = []
+
+    def apply(p, s):
+        p.latest["cover"] = {"name": s.name}
+        actions.append(s)
+
+    monkeypatch.setattr(cover, "apply", apply)
+    p = SimpleNamespace(
+        d=physical,
+        frame=None,
+        free=180,
+        step=230,
+        latest=prev,
+        steps=[step],
+        in_play=True,
+        cover_policy=SimpleNamespace(choose=lambda *args: (step, 0.13)),
+        cover_min=0.01,
+        u=np.zeros((500, 29)),
+    )
+    start = q.copy()
+    assert cover.consider(p, 230)
+    assert not cover.consider(p, 230)
+    assert actions == [step] and p.latest["cover"]["estimated_gain"] == 0.13
+    np.testing.assert_array_equal(q, start)
+    p.latest.pop("cover")
+    p.d.qvel[0] = 0.38
+    assert not cover.consider(p, 230)
+
+
+def test_cover_teacher_counts_time_for_both_preparatory_steps():
+    from supermimic.badminton.g1_cycle_cover_fit import Reach
+
+    reach = Reach(
+        [dict(home=[0.0, 0.0], point=[0.3, -0.5, 1.8], lead=41)], {"side": (0.5, np.array([0.4, 0.1]))}
+    )
+    assert 8 not in reach.trees and 9 in reach.trees
+    assert reach.trees[18].n == 1 and reach.trees[19].n == 2
+    assert reach.trees[19].query([0.7, -0.4, 1.8])[0] < 1e-7
+
+
+@pytest.mark.parametrize("hand,x", [("left", -3.5), ("right", 3.5)])
+def test_arm_envelope_has_same_dynamics_as_the_original_probe_and_is_private(hand, x):
+    from supermimic.badminton.g1_cycle_envelope import margins
+    from supermimic.badminton.g1_cycle_probe import Projection
+    from supermimic.badminton.g1_skills import equilibrium
+
+    m, d, w = build(hand)
+    q, u = equilibrium(m, w, hand, (x, 0.0))
+    d.qpos[:] = q
+    d.qvel[:] = 0.0
+    d.ctrl[w.a] = u
+    mujoco.mj_forward(m, d)
+    site = m.site("near/sweet_spot").id
+    direction = d.site_xmat[site].reshape(3, 3)[:, 2]
+    flight = np.r_[d.site_xpos[site] + 0.62 * direction, -10.0 * direction]
+    p = SimpleNamespace(
+        m=m,
+        d=d,
+        mot=w,
+        hand=hand,
+        dt=0.0005,
+        names=["a"],
+        book=[dict(hits=np.ones((7, 8)))],
+        docs=[dict(lead=6)],
+        site=site,
+        K=np.zeros((7, 29, 70)),
+        nom=np.tile(q, (7, 1)),
+        speed=np.zeros((7, 35)),
+        u=np.tile(u, (7, 1)),
+        kp=m.actuator_gainprm[w.a, 0],
+        limit=m.actuator_forcerange[w.a, 1],
+    )
+    a = SimpleNamespace(
+        name="a",
+        stop=6,
+        combined=False,
+        desired=np.array([12.0, 1.0, 7.0]),
+        tracker=SimpleNamespace(drag=0.219),
+    )
+    probe = Projection(p, a, 0, flight, braking=True)
+    batch = np.random.default_rng(671).uniform(-0.062, 0.062, (8, 14))
+    old = probe.run(batch)
+    new, arm = probe.arm(batch)
+    np.testing.assert_array_equal(old, new)
+    assert arm.shape == (8, 4, 7)
+    np.testing.assert_array_equal(new[:, 15:17], arm[:, :2, 3])
+    assert np.all(arm[:, 0] >= arm[:, 2] - 1.0e-8) and np.all(arm[:, 0] <= arm[:, 3] + 1.0e-8)
+    limits = m.jnt_range[probe.dof + 1 : probe.dof + 8]
+    assert np.all(margins(arm, limits) >= margins(arm, limits, brake_time=0.0))
+    np.testing.assert_array_equal(q, d.qpos)
+    assert not np.any(d.qvel) and d.time == 0.0
+    np.testing.assert_array_equal(d.ctrl[w.a], u)
+    np.testing.assert_array_equal(p.u, np.tile(u, (7, 1)))
+
+
+def test_arm_guard_corrects_a_predicted_crossing_without_worsening_legal_contact():
+    from supermimic.badminton.g1_cycle_envelope import margins, solve
+
+    class Predictor:
+        model = SimpleNamespace(jnt_range=np.tile([-1.0, 1.0], (30, 1)))
+        dof = 22
+        peak = 1.18
+
+        def arm(self, a):
+            y = np.zeros((len(a), 17))
+            y[:, 3] = 30.0
+            y[:, 13] = 10.0
+            envelope = np.zeros((len(a), 4, 7))
+            envelope[:, 3, 4] = self.peak + 0.5 * a[:, 4]
+            return y, envelope
+
+    model = Predictor()
+    delta, info = solve(model, 0.08)
+    assert info["after"] <= 0.08 and info["before"] > 0.17 and np.linalg.norm(delta) < 0.46
+    model.peak = 1.04
+    assert solve(model, 0.08) is None
+    with pytest.raises(ValueError):
+        margins(np.zeros((2, 4, 7)), np.zeros((7, 2)))
+
+
+def test_online_reception_inputs_precede_calibration_and_never_read_outcomes():
+    from supermimic.badminton.g1_cycle_reception import (
+        assemble,
+        describe,
+        recorded,
+        rotation,
+    )
+
+    yaw = 0.056
+    home = np.array([-3.25, 0.15])
+    other = np.array([3.23, 0.19])
+    step = (0.42, np.array([-0.1, 0.3]))
+    d = dict(
+        home=[-3.65, 0.0],
+        point=[-3.1, 0.88, 1.32],
+        finish_home=[-3.35, 0.0],
+        incoming=[-4.0, 0.3, -1.0],
+        outgoing=[12.0, 0.1, 5.0],
+        lead=39,
+        follow=48,
+    )
+    e = dict(
+        side=0,
+        shot="a",
+        impact=1.42,
+        start=1.03,
+        free=1.90,
+        decision_s=0.1,
+        decision_drag=0.22,
+        predicted=[-3.1, 0.44, 1.31, -3.9, 0.4, -0.93],
+        nominal_request=[12.0, 0.2, 6.0],
+        requested=[888.0, 999.0, 500.0],
+        step="s",
+    )
+    row = dict(
+        stances=[dict(start=home, yaw=yaw), dict(start=other, yaw=-0.025)],
+        decisions=[e, dict(e, side=1, step=None), dict(e, step=None)],
+        winner=1,
+    )
+    samples = list(recorded(row, {"a": d}, {"s": step}))
+    _, feat, request, _, _ = samples[0]
+    expected = describe(0, home, yaw, other, d, step, e["predicted"], 1.32, 0.22)
+    np.testing.assert_allclose(expected, feat)
+    np.testing.assert_array_equal(request, e["nominal_request"])
+    actual = assemble(feat[None], request[None], np.array([[4.0, -0.3, 1.8, 2.5]]))
+    assert actual.shape == (1, 66) and actual.dtype == np.float32
+    np.testing.assert_allclose(samples[-1][1][1:3], home + rotation(yaw) @ (step[1] + np.array([0.3, 0.0])))
+    e.update(requested=[1.0, 2.0, 3.0], outgoing=[np.nan], future=[np.nan])
+    row.update(winner=0, cycles=[{}])
+    revised = list(recorded(row, {"a": d}, {"s": step}))
+    for before, after in zip(samples, revised, strict=True):
+        for a, b in zip(before, after, strict=True):
+            np.testing.assert_array_equal(a, b)
+
+
+def test_outcome_prior_is_bounded_and_preserves_ties_and_ppo_float_precision():
+    from supermimic.badminton.g1_cycle_duel import adjust_prior
+
+    prior = np.array([0.02, -1.0, 0.02], dtype="f")
+    score = np.array([300.0, -0.3, -500.0])
+    np.testing.assert_array_equal(prior, adjust_prior(prior, score, 0.0))
+    np.testing.assert_array_equal(prior, adjust_prior(prior, np.ones(3), 2.0))
+    new = adjust_prior(prior, score, 1.3)
+    assert new.dtype == prior.dtype and abs(new - prior).max() <= 3.25
+    assert new[0] > new[2]
+    with pytest.raises(ValueError):
+        adjust_prior(prior, np.array([1.0, np.nan, 0.4]), 1.0)
+
+
+def test_stance_policy_uses_only_measured_support_and_candidate_geometry():
+    from supermimic.badminton.g1_cycle_duel import DIRECTIONS, WIDTH
+    from supermimic.badminton.g1_cycle_readiness import inputs, stance
+
+    q = np.zeros(36)
+    q[:4] = [-3.3, 0.4, 0.75, 1.0]
+    v = np.zeros(35)
+    v[:2] = [0.65, -0.31]
+    samples = [(0.035, q.copy(), v.copy(), [0.01, 0.02], [230.0, 65.0], 0.0)]
+    p = SimpleNamespace(
+        hand="left", latest={"shot": "d"}, free=8, frame=None,
+        stance=q[:2].copy(), translation=np.zeros(2),
+        nom=np.tile(q, (12, 1)), speed=np.zeros((12, 35)),
+        motion_log=SimpleNamespace(samples=samples),
+        docs=[dict(home=q[:2].copy(), point=[-2.8, 0.5, 2.02],
+                   incoming=[-4.0, 0.0, -1.0], finish_home=[-3.0, 0.2], lead=31)],
+    )
+    shot = np.r_[p.docs[0]["point"], p.docs[0]["incoming"]]
+    opts = [(0.0, 52, 0, shot, None, 0.1)]
+    phys = np.zeros((len(DIRECTIONS), WIDTH), dtype=np.float32)
+    x = inputs(p, 0.04, opts, phys)
+    assert x.shape == (len(DIRECTIONS), 98)
+    assert x[0, 0] == 1.0 and x[0, 6] == pytest.approx(0.65)
+    p.nom[5:] = 12
+    p.speed[5:] = 13
+    p.latest["irrelevant_future"] = 9.2
+    np.testing.assert_array_equal(inputs(p, 0.04, opts, phys), x)
+    frame = Stance(q[:2], [0.087, 0.029], 0.12)
+    p.frame = frame
+    q_w, v_w = q.copy(), v.copy()
+    q_w[:3] = frame.global_position(q[:3])
+    v_w[:3] = frame.R @ v[:3]
+    samples[0] = (0.035, q_w, v_w, *samples[0][3:])
+    world = np.r_[frame.global_position(shot[:3]), frame.R @ shot[3:]]
+    rotated = inputs(p, 0.04, [(0.0, 52, 0, world, None, 0.1)], phys)
+    np.testing.assert_allclose(rotated, x, atol=1e-6)
+    samples[0][4][1] = 0.0
+    assert not np.array_equal(inputs(p, 0.04, opts, phys), x)
+    with pytest.raises(ValueError, match="causal"):
+        stance(p, 0.03)
+    with pytest.raises(ValueError, match="causal"):
+        stance(p, 0.21)
+
+
+def test_support_labels_penalize_a_missed_recovery_only_on_the_affected_side():
+    from supermimic.badminton.g1_cycle_readiness import outcome, utility
+
+    e = dict(side=0, legal=True, stable=True, approach_m=1.02, bilateral_cycle=True)
+    row = dict(
+        cycles=[e, dict(e, side=1)], contacts=2, nets=2, stable=False, fault="ground",
+        decisions=[dict(side=i, shot="drive") for i in [0, 1, 0]], side_ok=[False, True],
+    )
+    np.testing.assert_array_equal(outcome(row, 0), [0, 0, 1, 1, 1, 1, 0])
+    np.testing.assert_array_equal(outcome(row, 2), [1, 1, 0, 0, 0, 0, 0])
+    row["fault"] = "timeout"
+    assert outcome(row, 2) is None
+    row["fault"] = "end"
+    assert outcome(row, 2) is None
+    assert outcome(row, 0)[-1] == -1.0
+    row["fault"] = "fall"
+    row["side_ok"] = [True, False]
+    assert outcome(row, 2) is None
+    assert outcome(row, 1)[0] == 1
+    y = torch.zeros((2, 7))
+    y[:, 0] = torch.tensor([0.24, 0.05])
+    assert utility(y)[0] < utility(y)[1]
+
+
+def test_readiness_checkpoint_is_optional_and_changes_only_the_action_prior(tmp_path):
+    from supermimic.badminton.g1_cycle_readiness import TASKS, configure, network, loss
+    from supermimic.badminton.g1_cycle_duel import adjust_prior
+
+    x = np.zeros((3, 98), dtype=np.float32)
+    opts = SimpleNamespace(readiness_policy=tmp_path / "risk.pt", readiness_gain=0.4,
+                           relative_starts=True, play="duel")
+    model = network(98)
+    torch.save(dict(version="g1_stance_1", tasks=TASKS, members=[model.state_dict()],
+                    mean=torch.zeros(98), std=torch.ones(98)), opts.readiness_policy)
+    a, b = SimpleNamespace(), SimpleNamespace()
+    configure([a, b], opts)
+    z, risk = a.readiness_model.score(x)
+    assert a.readiness_model is b.readiness_model and np.all((risk > 0) & (risk < 1))
+    np.testing.assert_allclose(adjust_prior(np.zeros(3), z, opts.readiness_gain), 0, atol=1e-6)
+    opts.readiness_gain = 0.0
+    configure([a, b], opts)
+    assert a.readiness_model is b.readiness_model is None
+    y = torch.ones((1, 7))
+    y[0, 0] = -1
+    logits = torch.zeros_like(y, requires_grad=True)
+    loss(logits, y).backward()
+    assert logits.grad[0, 0] == 0 and logits.grad[0, 1] < 0
+    opts.readiness_gain = 1.0
+    opts.play = "return"
+    with pytest.raises(ValueError, match="competitive"):
+        configure([a], opts)
+
+
+
+def test_movement_reward_requires_launch_before_impact_then_recovery():
+    from supermimic.badminton.g1_cycle_options import movement_credit
+
+    n = 9
+    trajectory = torch.zeros(90, n, 7)
+    trajectory[:, :, 5] = 1
+    trajectory[28:62, :, 3:5] = 0.15
+    trajectory[45, :, 6] = 1.0
+    trajectory[28:, :, 0] = 1.15
+    trajectory[10:28, :, 2] = 2.5
+    # No run before takeoff. Drifting during flight does not count.
+    trajectory[:40, 1, 0] = 0.0
+    trajectory[45, 2, 6] = 0.0
+    trajectory[:28, 3, 4] = 0.13  # only one foot was planted
+    trajectory[62:, 4, 3:5] = 0.08  # no touchdown
+    trajectory[62:, 5, 2] = 0.65  # still running
+    trajectory[30:, 6, 5] = 0  # hit after deactivation
+    strike = torch.zeros(n, 8)
+    strike[:, 3:7] = torch.tensor([2.4, 35.0, 4.0, -4.0])
+    good = torch.ones(n, dtype=torch.bool)
+    fallen = ~good
+    fallen[7] = True
+    excess = torch.zeros(n)
+    excess[8] = 0.175
+    val = movement_credit(trajectory, torch.zeros(n, 2), strike, good, good, fallen, excess)
+    assert val[0] == pytest.approx(1.0)
+    assert torch.all(val[[1, 2, 6, 7]] == 0)
+    assert torch.all(val[3:6] <= 0.211)
+    assert val[8] < val[0] * 0.20
+    assert not movement_credit(trajectory, torch.zeros(n, 2), strike, ~good, good, fallen, excess).any()
+    assert not movement_credit(trajectory, torch.zeros(n, 2), strike, good, ~good, fallen, excess).any()
+
+
+
+def test_swept_release_checks_subtick_clearance_and_never_changes_a_live_pose():
+    from supermimic.badminton.g1_cycle_release import swept_arms
+
+    x = np.zeros((2, 4, 71))
+    x[:, :, :3] = [0.5, 2.1, 0.7]
+    x[:, :, 3] = 1
+    x[:, :, 8] = np.arange(4)
+    x[:, :, 43] = 100.0
+    x[1, 0, 42], x[1, 1, 42] = 22.0, -22.0
+    before = x.copy()
+    q = swept_arms(x)
+    assert q.shape == (2, 12, 36)
+    np.testing.assert_allclose(q[:, 3::4, 7:], x[:, 1:, 7:36], atol=1e-12)
+    np.testing.assert_allclose(q[0, :, 8], np.arange(1, 13) / 4)
+    assert q[1, 1, 7] == pytest.approx(0.055)
+    np.testing.assert_array_equal(x, before)
+    with pytest.raises(ValueError):
+        swept_arms(x, 0)
+

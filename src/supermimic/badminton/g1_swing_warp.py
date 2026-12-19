@@ -196,6 +196,11 @@ class Swings:
         m.opt.iterations=60
         m.opt.tolerance=1.e-6
         self.bank=b=bank_factory(args,m,d,dev)
+        if getattr(b, 'material', None) is not None:
+            # The bank starts and settles in nominal support. Only the plant
+            # and the calibrated motor residual change on this surface.
+            ids=w.foot_capsules.ravel()
+            m.geom_solref[ids,0],m.geom_friction[ids,0]=b.material
         self.feeds=None
         self.measured=getattr(args,'measured',False)
         if self.measured and not getattr(args,'feeds',None):
@@ -207,6 +212,7 @@ class Swings:
                 raise ValueError('Invalid flight mixture or curriculum')
         self.steps=b.T
         self.side=torch.full((n,),int(args.hand=='right'),device=dev,dtype=torch.long)
+        self.foot_capsules=w.foot_capsules
         self.act=torch.as_tensor(w.a,dtype=torch.long,device=dev)
         self.span=torch.as_tensor(m.actuator_forcerange[w.a,1]/m.actuator_gainprm[w.a,0],
                                   device=dev,dtype=torch.float32)
@@ -223,6 +229,9 @@ class Swings:
         self.rot=wp.zeros((n,1),dtype=wp.mat33,device='cuda:0')
         with wp.ScopedStream(self.stream):
             self.model=mw.put_model(m)
+            if getattr(args, 'surface_noise', 0.0):
+                from .g1_cycle_ground import install
+                install(self, args.surface_noise)
             self.data=data=mw.put_data(m,d,nworld=n,nconmax=getattr(args,'nconmax',96),njmax=getattr(args,'njmax',768))
             mw.forward(self.model,data)
             mw.step(self.model,data)

@@ -1,0 +1,173 @@
+<div id="g1-shot-coverage" class="g1-shot-view">
+<style>
+#g1-shot-coverage{display:grid;gap:12px;color:var(--foreground);font-variant-numeric:tabular-nums}
+#g1-shot-coverage h2{padding-inline-end:80px}
+#g1-shot-coverage svg{display:block;width:100%;touch-action:manipulation}
+#g1-shot-coverage .result-key{display:flex;gap:6px 16px;align-items:center;flex-wrap:wrap}
+#g1-shot-coverage .result-key i{font-style:normal;font-size:1.08em;margin-right:4px}
+#g1-shot-coverage .point-detail{min-height:2.8em;line-height:1.6}
+#g1-shot-coverage .sequence-parts{display:flex;flex-wrap:wrap;gap:1px 12px}
+#g1-shot-coverage .sequence-parts span{white-space:nowrap}
+#g1-shot-coverage .field-top{display:flex;align-items:baseline;justify-content:space-between;gap:4px 12px;flex-wrap:wrap}
+#g1-shot-coverage .field-top strong{font-size:1.25em;font-weight:500}
+#g1-shot-coverage [data-part="legend"] span{white-space:nowrap}
+</style>
+<h2>G1 全场接球分布</h2>
+<div class="viz-controls">
+<label class="form-label">独立发球测试
+<select class="form-select" data-part="view"></select>
+</label>
+<label class="form-label">控制方案
+<select class="form-select" data-part="model"></select>
+</label>
+</div>
+<div class="field-top"><strong data-part="success"></strong><span data-part="change"></span></div>
+<div class="text-small sequence-parts" data-part="totals"></div>
+<div>
+<div class="field-top text-small"><span>蓝方半场</span><span>来球无人拦截时的落点</span><span>红方半场</span></div>
+<svg data-part="field" class="cursor-interaction" role="img" aria-label="单打场地俯视，两侧散点代表来球及处理结果"></svg>
+</div>
+<div data-part="legend" class="result-key text-small"></div>
+<div class="field-top text-small" data-part="zones"></div>
+<div>
+<label class="form-label" for="g1-probe">单球检查 <span data-part="number"></span></label>
+<input class="form-range" id="g1-probe" data-part="probe" type="range" min="0" step="1" value="0">
+<div data-part="detail" class="text-small point-detail sequence-parts" aria-live="polite"></div>
+</div>
+<script type="application/json" id="g1-shot-data">__G1_SHOTS__</script>
+<script>
+(()=>{
+const root=document.getElementById('g1-shot-coverage');
+const ui=Object.fromEntries([...root.querySelectorAll('[data-part]')].map(el=>[el.dataset.part,el]));
+const data=JSON.parse(root.querySelector('#g1-shot-data').textContent);
+const ns='http://www.w3.org/2000/svg';
+const fg='var(--foreground)', subtle='var(--muted-foreground)';
+const palette=[subtle,'var(--viz-series-2)','var(--orange)','var(--green)','var(--viz-series-1)','var(--red)'];
+const labels=['未选动作','挥空','触球后未完成','回球站稳','完整跳杀','摔倒'];
+const symbols=['·','×','▲','●','◆','■'];
+let selected=0, coords=[], current, arm;
+const svg=ui.field;
+function node(name,props,text){
+ const el=document.createElementNS(ns,name);
+ for(const [k,v] of Object.entries(props)) el.setAttribute(k,v);
+ if(text!==undefined) el.textContent=text;
+ svg.appendChild(el); return el;
+}
+function optionMenu(el,values,requested){
+ el.replaceChildren(...values.map((name,i)=>new Option(name,String(i))));
+ el.selectedIndex=Number.isInteger(requested)&&requested>=0&&requested<values.length?requested:0;
+}
+function parts(el,texts){
+ el.replaceChildren(...texts.map(t=>{
+  const span=document.createElement('span');span.textContent=t;return span;
+ }));
+}
+function persist(){
+ const row=current.rows[selected];
+ if(window.openai?.setWidgetState) window.openai.setWidgetState({modelContent:{test:current.name,control:current.arms[arm],seed:row[0],region:row[3]},privateContent:{view:ui.view.selectedIndex,arm,selected}}).catch(()=>{});
+}
+function pick(k,save=true){
+ selected=Math.max(0,Math.min(current.rows.length-1,k));
+ ui.probe.value=String(selected);
+ const row=current.rows[selected], d=row[4+arm], baseline=row[4], alternative=row[5];
+ ui.number.textContent=(selected+1)+' / '+current.rows.length;
+ const side=row[1]<0?'蓝方':'红方';
+ let extra=[];
+ if(d[2]!==null)extra.push('起跳前位移 '+d[2].toFixed(2)+' m');
+ if(d[3]!==null)extra.push('滞空 '+d[3].toFixed(2)+' s');
+ if(d[4]!==null)extra.push('出球 '+d[4].toFixed(1)+' m/s');
+ parts(ui.detail,[side+' · '+row[3], '距网 '+Math.abs(row[1]).toFixed(2)+' m','种子 '+row[0], labels[baseline[0]]+' → '+labels[alternative[0]],...extra]);
+ const marker=svg.querySelector('[data-picked]');
+ if(marker && coords[selected]){marker.setAttribute('cx',coords[selected][0]);marker.setAttribute('cy',coords[selected][1])}
+ if(save) persist();
+}
+function draw(){
+ const w=Math.floor(svg.getBoundingClientRect().width);
+ if(w<100||!current)return;
+ const pad=w<420?6:12,s=(w-2*pad)/13.4,cx=w/2,cy=2.59*s+9;
+ const h=cy*2+20;
+ svg.setAttribute('height',h);
+ svg.setAttribute('viewBox','0 0 '+w+' '+h);
+ svg.replaceChildren();
+ const x=(u)=>cx+u*s, y=(v)=>cy-v*s;
+ const rule=(xa,ya,xb,yb,width=1,opacity=.4)=>node('line',{x1:x(xa),x2:x(xb),y1:y(ya),y2:y(yb),stroke:fg,'stroke-width':width,opacity});
+ node('rect',{x:pad,y:y(2.59),width:w-2*pad,height:5.18*s,fill:'color-mix(in srgb,var(--green) 4%,transparent)',stroke:subtle,'stroke-width':1});
+ for(const a of [-1,1]){
+  rule(1.98*a,-2.59,1.98*a,2.59,.8,.26);
+  rule(1.98*a,0,6.7*a,0,.8,.24);
+ }
+ rule(0,-2.73,0,2.73,1.7,.8);
+ const ticks=w<425?[-6.7,0,6.7]:[-6.7,-4.5,-2.25,0,2.25,4.5,6.7];
+ ticks.forEach(t=>node('text',{x:x(t),y:h-4,fill:subtle,'text-anchor':Math.abs(t)===6.7?(t<0?'start':'end'):'middle','font-size':11},t?Math.abs(t)+' m':'球网'));
+ coords=current.rows.map(row=>[x(row[1]),y(row[2])]);
+ const r=Math.min(3.45,Math.max(1.62,s*.059));
+ for(const type of [0,1,2,5,3,4]){
+  let path='';
+  current.rows.forEach((row,i)=>{
+   if(row[4+arm][0]!==type)return;
+   const [a,b]=coords[i], u=r*(type===0?.72:type===4?1.44:1);
+   if(type===1){path+='M'+(a-u)+' '+(b-u)+'l'+(u*2)+' '+(u*2)+'m0 '+(-u*2)+'l'+(-u*2)+' '+(u*2);return}
+   if(type===2){path+='M'+(a-u)+' '+(b+u)+'h'+2*u+'l'+(-u)+' '+(-2*u)+'Z';return}
+   if(type===4){path+='M'+(a-u)+' '+b+'l'+u+' '+(-u)+'l'+u+' '+u+'l'+(-u)+' '+u+'Z';return}
+   if(type===5){path+='M'+(a-u)+' '+(b-u)+'h'+2*u+'v'+2*u+'h'+(-2*u)+'Z';return}
+   path+='M'+(a-u)+' '+b+'a'+u+' '+u+' 0 1 0 '+(2*u)+' 0a'+u+' '+u+' 0 1 0 '+(-2*u)+' 0Z';
+  });
+  if(path) node('path',{d:path,fill:type===1?'none':palette[type],stroke:type===1?palette[type]:'none','stroke-width':1.35,opacity:type===0?.52:.88});
+ }
+ node('circle',{'data-picked':'1',r:r+3.5,fill:'none',stroke:fg,'stroke-width':1.65});
+ pick(selected,false);
+}
+function summary(){
+ const groups=new Map(), rows=current.rows, n=rows.length;
+ const counts=labels.map(()=>0);
+ let contact=0, original=0;
+ for(const row of rows){
+  const [code,hit]=row[4+arm];
+  counts[code]++; contact+=hit;
+  original+=Number([3,4].includes(row[4][0]));
+  if(!groups.has(row[3]))groups.set(row[3],[0,0]);
+  const value=groups.get(row[3]);value[1]++;value[0]+=Number(code===3||code===4);
+ }
+ const good=counts[3]+counts[4], change=(good-original)*100/n;
+ ui.success.textContent='回球并站稳　'+good+' / '+n+'  ('+(100*good/n).toFixed(1)+'%)';
+ ui.change.textContent=arm?'相对基线 '+(change>0?'+':'')+change.toFixed(1)+' 个百分点':'基线';
+ ui.change.style.color=change>0?'var(--green)':change<0?'var(--red)':fg;
+ parts(ui.totals,['选定动作 '+(n-counts[0]),'实际触球 '+contact,'完整双脚跳杀 '+counts[4],'摔倒 '+counts[5]]);
+ ui.legend.replaceChildren(...labels.map((label,i)=>{
+  const box=document.createElement('span'), sym=document.createElement('i');
+  sym.style.color=palette[i];sym.textContent=symbols[i];
+  box.append(sym, (i===3?'其他站稳回球':label)+' '+counts[i]);return box;
+ }));
+ ui.zones.replaceChildren(...[...groups].map(([region,[k,n]])=>{
+  const span=document.createElement('span');span.textContent=region+'站稳 '+k+' / '+n;return span;
+ }));
+ ui.probe.max=n-1;
+ draw();
+}
+function load(view,model,idx){
+ optionMenu(ui.view,data.map(t=>t.name),view);
+ current=data[ui.view.selectedIndex];
+ optionMenu(ui.model,current.arms,model);
+ arm=ui.model.selectedIndex;
+ selected=Number.isInteger(idx)&&idx>=0&&idx<current.rows.length?idx:current.first;
+ summary();
+}
+function restore(state){
+ const v=state?.privateContent;
+ load(v?.view??0,v?.arm??1,v?.selected);
+}
+ui.view.addEventListener('change',()=>{load(ui.view.selectedIndex,arm);persist()});
+ui.model.addEventListener('change',()=>{arm=ui.model.selectedIndex;summary();persist()});
+ui.probe.addEventListener('input',()=>pick(Number(ui.probe.value),false));
+ui.probe.addEventListener('change',persist);
+svg.addEventListener('click',e=>{
+ const r=svg.getBoundingClientRect();let best=Infinity,chosen=selected;
+ coords.forEach(([x,y],i)=>{const d=(x-e.clientX+r.left)**2+(y-e.clientY+r.top)**2;if(d<best){best=d;chosen=i}});
+ pick(chosen);
+});
+restore(window.openai?.widgetState);
+window.addEventListener('openai:set_globals',e=>{if(e.detail?.globals?.widgetState)restore(e.detail.globals.widgetState)});
+new ResizeObserver(draw).observe(root);
+})();
+</script>
+</div>

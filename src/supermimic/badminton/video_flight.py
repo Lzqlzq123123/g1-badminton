@@ -47,7 +47,7 @@ def flight(v, t, k=DRAG, steps=40):
     return dx, v
 
 
-def shoot(delta, t, k=DRAG, steps=40):
+def shoot(delta, t, k=DRAG, steps=40, *, integrator=flight):
     """Solve outgoing velocity given *one* desired interception, not a path."""
     t = np.asarray(t, float)
     if np.any(t <= 0):
@@ -60,7 +60,7 @@ def shoot(delta, t, k=DRAG, steps=40):
     eps = 1.e-5
     for _ in range(11):
         trial = v[..., None, :] + eps*np.vstack([np.zeros(3), np.eye(3)])
-        dx = flight(trial, t[..., None], np.asarray(k)[..., None], steps)[0]
+        dx = integrator(trial, t[..., None], np.asarray(k)[..., None], steps)[0]
         err = y-dx[..., 0, :]
         if np.max(np.abs(err)) < 1.e-9:
             break
