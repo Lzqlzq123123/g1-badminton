@@ -160,6 +160,7 @@ def sample(item):
             match._args.agility_bonus,
             movement_return=getattr(match._args, "movement_return", False),
             court_return=getattr(match._args, "court_return", False),
+            recovery_bonus=getattr(match._args, "recovery_bonus", 0.0),
         )
     else:
         reward = credit(result, win, reply=match._args.reply_bonus, agility=match._args.agility_bonus)
@@ -189,8 +190,10 @@ def sample(item):
     return record, data
 
 
-def games(count, first, win, repeat=1):
+def games(count, first, win, repeat=1, *, lift_share=0.):
     # Independent serves, mixed court positions and perturbed known overheads.
+    if not 0. <= lift_share <= 1.:
+        raise ValueError("Expected a lift share in [0,1]")
     if repeat < 1 or count % repeat:
         raise ValueError("Incomplete launch groups")
     for i in range(count // repeat):
@@ -204,6 +207,9 @@ def games(count, first, win, repeat=1):
         if zone == "drill" and rng.uniform() < 0.50:
             key = "ret62_left" if hand == "left" else "ret61_right"
         level = float(rng.uniform(0.63, 1.46))
+        if lift_share and rng.random() < lift_share:
+            zone = "defensive_lift"
+            key = "get71_" + hand
         for replica in range(repeat):
             yield (key, seed, None if zone == "drill" else str(zone), level, win, replica)
 
@@ -241,6 +247,10 @@ def train(args):
         or not 0.0 <= args.agility <= 3.0
     ):
         raise ValueError("Invalid PPO dimensions")
+    recovery = getattr(args, "recovery_bonus", 0.0)
+    lift_share = getattr(args, "lift_share", 0.0)
+    if not 0. <= recovery <= 4. or not 0. <= lift_share <= 1.:
+        raise ValueError("Invalid recovery bonus or defensive lift sampling share")
     started = monotonic()
     torch.set_num_threads(1)
     if not 1 <= args.repeat <= args.points // 2 or args.points % args.repeat:
@@ -256,6 +266,7 @@ def train(args):
     match._args = settings(config)
     match._args.reply_bonus = args.reply
     match._args.agility_bonus = args.agility
+    match._args.recovery_bonus = recovery
     match._goals = json.loads(Path(config["test_goals"]).read_text())
     match._players, match._docs = match.make(match._args)
     from .g1_cycle_history import RallyMemory
@@ -270,7 +281,7 @@ def train(args):
     match._args.court_return = getattr(args, "court_return", False)
     if match._args.court_return and not match._args.movement_return:
         raise ValueError("Court credit requires --movement-return")
-    if match._args.movement_return and not match._args.rally_memory:
+    if (match._args.movement_return or recovery) and not match._args.rally_memory:
         raise ValueError("Movement reward requires a memory policy")
     net = net.share_memory()
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.008)
@@ -294,7 +305,8 @@ def train(args):
             first = args.seed + it * (args.points // args.repeat)
             points = []
             samples = []
-            for summary, data in pool.map(sample, games(args.points, first, args.win, args.repeat)):
+            group = games(args.points, first, args.win, args.repeat, lift_share=lift_share)
+            for summary, data in pool.map(sample, group):
                 points.append(summary)
                 samples.extend(data)
             batch = pack(samples)
@@ -407,6 +419,9 @@ if __name__ == "__main__":
     p.add_argument("--duration", type=float, default=17.0)
     p.add_argument("--lr", type=float, default=0.00185)
     p.add_argument("--win", type=float, default=1.65)
+    p.add_argument("--lift-share", type=float, default=0.0, help="Fraction of extra defensive lifts")
+    p.add_argument("--recovery-bonus", type=float, default=0.0,
+                   help="Bonus for a stable next contact after a jump or a run")
     p.add_argument("--reply", type=float, default=0.0, help="Additional reward for enabling a legal response")
     p.add_argument(
         "--agility",

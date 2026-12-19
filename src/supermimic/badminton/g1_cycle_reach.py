@@ -263,7 +263,15 @@ class Response:
                     "Arm guard requires an additive reactive controller and threshold 0.02 to 0.25"
                 )
             self.arm_guard = args.arm_guard
-        if getattr(args, "release_guard", 0.0):
+        if getattr(args, "clearance_policy", None):
+            from .g1_cycle_clearance import Policy
+
+            if (not hasattr(self, "release") or getattr(args, "release_guard", 0.)
+                    or getattr(args, "swept_release", False)):
+                raise ValueError("The learned release replaces the simulation guard")
+            self.release = Policy(args.clearance_policy, getattr(args, "clearance_min", .4),
+                                  getattr(args, "clearance_strength", 1.))
+        elif getattr(args, "release_guard", 0.0):
             from .g1_cycle_release import Guard
 
             if not hasattr(self, "release"):

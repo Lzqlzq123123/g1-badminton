@@ -28,6 +28,7 @@ def settings(config):
         "rescue",
         "preference",
         "landing_policy",
+        "runup_policy",
         "picker",
         "continuation",
         "law",

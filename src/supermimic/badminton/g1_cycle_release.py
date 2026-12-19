@@ -156,7 +156,7 @@ class Teacher:
             raise ArithmeticError("Failed to evaluate arm distance")
         return gap
 
-    def assess(self, p, j):
+    def assess(self, p, j, *, diagnostics=None):
         u = p.u[j : j + TICKS]
         sl = slice(j, j + TICKS + 1)
         ref = np.column_stack((p.nom[sl], p.speed[sl]))
@@ -182,6 +182,8 @@ class Teacher:
             return X, peak[:, 15:], signs, gap
 
         _, peak, signs, gap = rollout(u[None])
+        if diagnostics is not None:
+            diagnostics.update(excess=float(peak.max()), gap=float(gap[0]))
         if peak.max() <= self.threshold and gap[0] >= -0.020:
             return None
         return search(rollout, u, self.sim.span, self.hand)

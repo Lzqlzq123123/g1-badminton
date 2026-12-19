@@ -30,6 +30,7 @@ FILES = {
     "readiness_policy",
     "decision_policy",
     "timing_policy",
+    "clearance_policy",
     "excitation_profile",
     "follow",
     "continuation",
@@ -53,6 +54,7 @@ FILES = {
     "preference",
     "sight_picker",
     "route_policy",
+    "runup_policy",
     "calibrate",
 }
 REPEATED = {

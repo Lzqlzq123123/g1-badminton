@@ -31,7 +31,7 @@ def stable(p, now, home):
   )
 
 
-def opportunity(p, now, cap):
+def opportunity(p, now, cap, *, observe_only=False):
   """Return the next decision tick and earliest permitted new motor tick."""
   if not isinstance(cap, int) or not 0 <= cap <= 60:
     raise ValueError("Invalid recovery allowance")
@@ -47,7 +47,9 @@ def opportunity(p, now, cap):
   home = np.asarray(doc["finish_home"]) + p.latest.get("displacement", 0.0)
   if not stable(p, now, home):
     return now + 1, p.free
-  return now, now
+  # Match the support-confirmation clock while optionally preserving
+  # the entire prior movement. This isolates the observation effect.
+  return now, p.free if observe_only else now
 
 
 def reserve(p, entry, allowed, impact, index, step):

@@ -154,10 +154,12 @@ def court_credit(row):
     return gain, cost
 
 
-def rewards(row, win, reply, agility, *, movement_return=False, court_return=False):
+def rewards(row, win, reply, agility, *, movement_return=False, court_return=False, recovery_bonus=0.):
     """Back up a bounded rally return. Repeated stationary feeds do not compound forever."""
     if court_return and not movement_return:
         raise ValueError("Court credit requires movement return")
+    if not 0. <= recovery_bonus <= 4.:
+        raise ValueError("Expected a finite recovery bonus in [0, 4]")
     gains, costs = court_credit(row) if court_return else ({}, [0.0, 0.0])
     labels = {}
     score = {}
@@ -205,6 +207,13 @@ def rewards(row, win, reply, agility, *, movement_return=False, court_return=Fal
                     local += 0.55 * agility
             elif repeated:
                 local -= min(0.95, 0.42 + 0.52 * reply)
+            if recovery_bonus and stable and back and third and (jump or run):
+                # Credit the launch choice only after an actual opponent
+                # reply and a legal, settled stroke by the same player.
+                # A winner or a missing future cannot earn this bonus.
+                same = row["cycles"][i + 2]
+                if same.get("stable") and same.get("planned"):
+                    local += recovery_bonus * (1.0 if jump else .45)
             if not stable:
                 local -= 0.72
         elif label[0] < 0.0:

@@ -352,6 +352,11 @@ def reshape(folder, name, delta, args):
     if distance:
         run_tick = k - getattr(args, "swing_ticks", 20)
         obj.visual_cost = ApproachCost(obj.visual_cost, b["q"], run_tick, distance)
+    push = getattr(args, "push_scale", 0.)
+    if push:
+        from .g1_cycle_propulsion import PushSupport
+
+        obj.visual_cost = PushSupport.from_motion(sim.m, w, b["q"], k, push, obj.visual_cost)
     # Warm start on the previous feasible dynamics. The costs and derivatives
     # see the shifted target while the integrator sees only motor commands.
     seed = SimpleNamespace(
@@ -409,6 +414,8 @@ def reshape(folder, name, delta, args):
         doc["path"]["body_share"] = args.body_share
     if reserve:
         doc["path"]["wrist_reserve_rad"] = reserve
+    if push:
+        doc["path"].update(push_scale=push, push_ticks=[obj.visual_cost.start, obj.visual_cost.stop])
     if continuation is not None:
         doc["path"]["continuation"] = continuation
     if shorten:
@@ -474,6 +481,9 @@ def solve(inputs):
 
 
 def validate(args):
+    push = getattr(args, "push_scale", 0.)
+    if push and not .001 <= push <= .1:
+        raise ValueError("Push tolerance must be 1 to 100 mm")
     if not 0.0 < args.radius < 1.3 or min(args.workers, args.threads, args.loops) < 1:
         raise ValueError("Invalid optimizer arguments")
     if getattr(args, "shorten", 0) and getattr(args, "lengthen", 0):
@@ -610,5 +620,9 @@ if __name__ == "__main__":
     p.add_argument("--pose", type=float, default=1.42)
     p.add_argument("--effort", type=float, default=0.246)
     p.add_argument("--capture", type=float, default=210.0)
+    p.add_argument(
+        "--push-scale", type=float, default=argparse.SUPPRESS,
+        help="Final double-support tolerance in metres for offline jump fitting",
+    )
     p.add_argument("--seed", type=int, default=391572)
     main(p.parse_args())

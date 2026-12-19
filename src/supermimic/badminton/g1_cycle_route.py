@@ -117,6 +117,9 @@ def before_stroke(p, idx, delay, step):
     p.nom[delay:end, :2] += p.translation
     p.nom[end:, :2] = np.asarray(p.docs[idx]["finish_home"]) + p.translation
     p.plan["hits"][delay + p.docs[idx]["lead"], 1:3] += p.translation
+    runup = getattr(p, "runup", None)
+    if runup is not None and step is not None:
+        runup.apply(p, step, idx, start)
     return start
 
 
@@ -219,7 +222,15 @@ def configure(players, args):
     if calibration and not paths:
         raise ValueError("Step calibration requires a footwork policy")
     steps = load_steps(paths, calibration=calibration) if paths else None
+    runup = None
+    if getattr(args, "runup_policy", None):
+        if not paths:
+            raise ValueError("Run-up corrections require a footwork policy")
+        from .g1_cycle_runup import RunUp
+
+        runup = RunUp(args.runup_policy, getattr(args, "runup_strength", 1.0))
     for p in players:
+        p.runup = runup
         gain = getattr(args, "joint_brake", 0.0)
         p.joint_brake = None
         if gain:
@@ -303,6 +314,8 @@ def add_options(parser):
         help="Minimum planned contact height for one wrist stage, indexed by remaining ticks",
     )
     add_start_options(parser)
+    parser.add_argument("--runup-policy", type=Path, help="Correct the approach and launch as a single motion")
+    parser.add_argument("--runup-strength", default=1.0, type=float, help="Strength of the learned run-up adjustment")
     parser.add_argument(
         "--step-calibration", type=float, default=0.0,
         help="Use the learned step end point for routing and handoff (0=requested, 1=predicted)"
@@ -341,6 +354,9 @@ def add_options(parser):
     parser.add_argument("--rescue", type=Path, help="Late 14-axis learned arm correction")
     parser.add_argument("--rescue-mode", choices=("direct", "check", "ensemble"), default="check")
     parser.add_argument("--rescue-low", type=float, default=0.939)
+    parser.add_argument("--clearance-policy", type=Path, help="Learned two-arm follow-through")
+    parser.add_argument("--clearance-min", type=float, default=.4)
+    parser.add_argument("--clearance-strength", type=float, default=1.)
     parser.add_argument(
         "--swept-release", action="store_true", help="Test mid-tick arm and shaft clearance after a stroke"
     )

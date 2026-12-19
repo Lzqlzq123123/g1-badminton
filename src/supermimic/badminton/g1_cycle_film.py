@@ -175,12 +175,15 @@ def render(args):
         extend(trace, info, report, data)
     w = args.width
     h = w * 9 // 16
-    reference = getattr(args, "compare_wrist", None)
+    timing = getattr(args, "compare_timing", None)
+    reference = timing or getattr(args, "compare_wrist", None)
     comparison = None
     if reference:
         from .g1_cycle_wristfilm import Comparison
 
-        comparison = Comparison(reference, source, args.compare_index, w, args.aa, args.fps)
+        comparison = Comparison(
+            reference, source, args.compare_index, w, args.aa, args.fps, timing=bool(timing)
+        )
     overlay = OverlayEnd(w, h, trace, info, "physical")
     overlay.measured = Motion(data)
     overlay.ground = info["duration"]
@@ -269,8 +272,10 @@ if __name__ == "__main__":
     )
     p.add_argument("--rate", type=float, default=0.5)
     p.add_argument("--view", default="auto")
-    p.add_argument("--compare-wrist", type=Path, help="Matched original before changing follow-up wrists")
-    p.add_argument("--compare-index", type=int, default=5, help="One-based shot for wrist comparison")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--compare-timing", type=Path, help="Matched baseline before waiting for support")
+    group.add_argument("--compare-wrist", type=Path, help="Matched original before changing follow-up wrists")
+    p.add_argument("--compare-index", type=int, default=5, help="One-based shot for matched comparison")
     p.add_argument(
         "--show-fall", action="store_true", help="Allow a labelled failure that terminates at the fall"
     )

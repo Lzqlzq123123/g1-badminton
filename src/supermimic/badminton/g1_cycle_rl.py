@@ -163,6 +163,8 @@ def preparation_credit(at, lead, release, q, v, sole, home):
 
 
 class Course(Arena):
+    brake = None
+
     def __init__(self, args):
         self.supports = None
         self.approach = None
@@ -201,6 +203,10 @@ class Course(Arena):
             return torch.as_tensor(x, device=self.device, dtype=torch.float32)
 
         self.joint_cost = getattr(args, "joint_cost", 0.0)
+        if getattr(args, "joint_brake", 0.0):
+            from .g1_cycle_brake import JointBrake
+
+            self.brake = JointBrake.parallel(self.m, self.act, args.joint_brake, args.brake_lead)
         if self.joint_cost:
             self.limits_q = put(self.m.jnt_range[1:])
         self.response = put(law)
@@ -219,6 +225,11 @@ class Course(Arena):
         self.readiness = getattr(args, "readiness", 0.0)
         self.preparation = getattr(args, "preparation", 0.0)
         self.agility = getattr(args, "agility", 0.0)
+        self.propulsion = getattr(args, "propulsion", 0.)
+        if self.propulsion:
+            from .load_measure import SoleLoad
+
+            self.pressure_meter = SoleLoad(self.m, self.n, self.foot_capsules, self.stream)
         if self.agility:
             import warp as wp
 
@@ -380,12 +391,17 @@ class Course(Arena):
             passed,
         )
 
+    def motor_command(self, u):
+        if self.brake is not None:
+            u = self.brake.batch(self.q[:, 7:], self.v[:, 6:], u)
+        if getattr(self.args, "motor_noise", 0.0):
+            u = torch.lerp(u + self.bias, self.ctrl[:, self.act], self.lag)
+        return u
+
     def command(self, k, dx, a):
         if self.holding:
             idle = super().command(k, dx, torch.zeros_like(a))
-            if getattr(self.args, "motor_noise", 0.0):
-                idle = torch.lerp(idle + self.bias, self.ctrl[:, self.act], self.lag)
-            return idle
+            return self.motor_command(idle)
         b, ix = self.bank, self.idx
         tick = self.tick(k)
         at = k - self.lead + self.window
@@ -410,9 +426,7 @@ class Course(Arena):
         result = guided + a * self.scale
         if self.swing_bank is not None:
             result = self.swing_bank.apply(k, dx, b.ctrl[ix, tick], guided, result)
-        if getattr(self.args, "motor_noise", 0.0):
-            result = torch.lerp(result + self.bias, self.ctrl[:, self.act], self.lag)
-        return result
+        return self.motor_command(result)
 
     def outcome(self, k, dx, raw):
         last = self.last
@@ -430,12 +444,12 @@ class Course(Arena):
         r -= 0.004 * self.last.square().mean(1) + 0.002 * (self.last - last).square().mean(1)
         r -= 1.7 * (self.fell & alive)
         if self.joint_cost:
-            # Penalize measured excess and an impending limit at the next
-            # controller tick. No hard clipping or editing of joint state.
+            # Use the same prediction horizon as the motor filter when
+            # enabled. Limit excess is always measured on the plant state.
             q, v = self.q[:, 7:], self.v[:, 6:]
             lo, hi = self.limits_q.unbind(1)
             excess = torch.maximum(q - hi, lo - q).clamp_min(0.0).amax(1)
-            future = q + v * 0.010
+            future = q + v * (self.brake.lead if self.brake is not None else 0.010)
             risk = torch.maximum(future - hi, lo - future).clamp_min(0.0).amax(1)
             self.peak_excess = torch.maximum(self.peak_excess, excess * active * alive)
             r -= self.joint_cost * (
@@ -472,13 +486,19 @@ class Course(Arena):
                 + 0.8 / (1.0 + (self.post_error / 0.04).square())
             )
         if self.agility:
-            # Foot geometry gives the air/ground phase without assuming a
-            # nominal takeoff time. Native scoring additionally checks forces.
+            # The current geometry defines the air/ground phase independently
+            # of the nominal swing clock. Propulsion also samples solved forces.
             sole = (
                 self.geom_pos[:, self.feet, 2]
                 - self.size[:, :, 0]
                 - self.size[:, :, 1] * self.geom_rot[:, self.feet, 2, 2].abs()
             ).amin(dim=2)
+            if self.propulsion:
+                load, _ = self.pressure_meter.read(self.data)
+                self.push_trace.append(torch.cat((
+                    sole.amin(1, keepdim=True), load, (new & active & alive)[:, None],
+                    self.q[:, :2], self.v[:, :2].norm(dim=1, keepdim=True),
+                ), dim=1))
             high = self.desired.norm(dim=1) > 34.0
             up = (sole.amin(dim=1) / 0.075).clamp(0.0, 1.0)
             before = at < self.lead
@@ -531,6 +551,9 @@ class Course(Arena):
         self.training = train
         self.focus = train and self.args.focus != 1.0
         self.reset(amplitude, seed)
+        if self.propulsion:
+            self.push_trace = []
+            self.push_start = self.q[:, :2].clone()
         if self.joint_cost or self.route_actor is not None:
             self.peak_excess = self.q.new_zeros(self.n)
         if self.route_actor is not None:
@@ -576,6 +599,13 @@ class Course(Arena):
             - 0.15 * self.record[:, 7]
         )
         reward += self.agility * (0.85 * (inside & self.closed) + 0.60 / (1.0 + (error / 0.72).square()))
+        if self.propulsion:
+            from .g1_cycle_push import propulsion_credit
+
+            push = propulsion_credit(torch.stack(self.push_trace), self.push_start, self.record,
+                                     inside, self.closed, self.fell)
+            self.push_trace.clear()
+            reward += self.propulsion * push["reward"]
         if self.movement_bonus:
             from .g1_cycle_options import movement_credit
 
@@ -593,6 +623,13 @@ class Course(Arena):
             mean_return=float(r.sum(0).mean()),
             **self.report(),
         )
+        if self.propulsion:
+            ret["takeoff"] = dict(
+                smash=int(push["smash"].sum()), cycle=int(push["cycle"].sum()),
+                airborne_with_push=int(push["bilateral"].sum()),
+                mean_impulse_ns=push["impulse"].mean(0).tolist(),
+                weighted_reward=float(self.propulsion * push["reward"].mean()),
+            )
         if hasattr(self, "ground_table"):
             from .g1_cycle_ground import report as surface_report
 
@@ -853,6 +890,11 @@ def train(args):
         raise ValueError(
             "Use a decision tick after the delay, aligned to the policy period, no later than 200 ms"
         )
+    push = getattr(args, "propulsion", 0.)
+    if not 0. <= push <= 6. or (push and (
+        not args.agility or getattr(args, "impact_states", None) or getattr(args, "recovery_pairs", False)
+    )):
+        raise ValueError("Use a propulsion reward up to 6 with full active agility cycles")
     early = getattr(args, "preparation", 0.0)
     if not 0.0 <= early <= 5.0 or (early and not args.agility):
         raise ValueError("Use a preparation reward in [0, 5] with a positive agility term")
@@ -866,6 +908,8 @@ def train(args):
         raise ValueError("--guard requires --reflex")
     if not 0.0 <= getattr(args, "joint_cost", 0.0) <= 5.0:
         raise ValueError("Invalid joint penalty")
+    if not 0.0 <= getattr(args, "joint_brake", 0.0) <= 1.0 or not 0.0 < getattr(args, "brake_lead", 0.009) <= 0.02:
+        raise ValueError("Invalid motor brake strength or lead")
     torch.set_num_threads(1)
     torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("high")
@@ -1099,6 +1143,8 @@ if __name__ == "__main__":
     p.add_argument("--reflex", type=Path, action="append", help="Train with the deployed swing actors")
     p.add_argument("--guard", type=Path, help="Deployed free-arm follow-through policy")
     p.add_argument("--joint-cost", type=float, default=0.0)
+    p.add_argument("--joint-brake", type=float, default=0.0, help="Motor filter strength during PPO rollouts")
+    p.add_argument("--brake-lead", type=float, default=0.009, help="Joint projection horizon in seconds")
     p.add_argument("--inverse", type=Path)
     p.add_argument("--blend", type=float, default=1.0)
     p.add_argument("--support-data", type=Path, nargs="+")
@@ -1150,6 +1196,8 @@ if __name__ == "__main__":
     p.add_argument("--repeat", type=int, default=4)
     p.add_argument("--margin", type=float, default=0.17)
     p.add_argument("--agility", type=float, default=0.0)
+    p.add_argument("--propulsion", type=float, default=0.,
+                   help="PPO credit for measured simultaneous takeoff, a live smash and stable return")
     p.add_argument("--strength", type=float, default=1.0)
     p.add_argument("--std", type=float, default=0.165)
     p.add_argument("--lr", type=float, default=0.00026)

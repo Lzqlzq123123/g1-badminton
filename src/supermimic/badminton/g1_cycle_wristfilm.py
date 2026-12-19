@@ -18,8 +18,9 @@ GOLD = (253, 192, 104)
 AQUA = (96, 231, 215)
 
 
-def validate(a, b, ta, tb, i):
-    """Reject mismatches in every variable except the follow-up wrist student."""
+def validate(a, b, ta, tb, i, *, timing=False):
+    """Require a matched prefix, one changed policy and a measured intervention."""
+    policy = "timing_policy" if timing else "followup_rescue"
     if i < 2 or any(a[k] != b[k] for k in ("opening", "seed", "handedness", "stances")):
         raise ValueError("Expected one matched opening")
     settings, aims = [], []
@@ -30,16 +31,19 @@ def validate(a, b, ta, tb, i):
         if cfg.get("trials") == 1 and len(cfg["keys"]) == 1:
             cfg.pop("lazy_motions", None)
         if (
-            bool(cfg.pop("followup_rescue", None)) != extra
+            bool(cfg.pop(policy, None)) != extra
             or config["assisted"]
             or not np.array_equal(trace["serve"], config["opening"])
             or i + 1 >= len(config["hits"])
             or i >= len(config["nets"])
             or i >= len(config["aim"])
         ):
-            raise ValueError("Expected unassisted wrist comparison with a legal reply")
+            raise ValueError("Expected unassisted comparison with a legal reply")
         settings.append(cfg)
         aim = dict(config["aim"][i])
+        if timing:
+            aims.append(aim)
+            continue
         if not aim.get("rescue"):
             raise ValueError("Both programs must make a correction")
         aim["rescue"] = dict(aim["rescue"])
@@ -47,7 +51,7 @@ def validate(a, b, ta, tb, i):
         aims.append(aim)
     if (
         settings[0] != settings[1]
-        or aims[0] != aims[1]
+        or (not timing and aims[0] != aims[1])
         or a["hits"][:i] != b["hits"][:i]
         or a["aim"][:i] != b["aim"][:i]
     ):
@@ -55,6 +59,20 @@ def validate(a, b, ta, tb, i):
     side = a["hits"][i]["side"]
     if b["hits"][i]["side"] != side:
         raise ValueError("Inconsistent player")
+    if timing:
+        old, new = aims
+        if (
+            any(old[k] != new[k] for k in ("time", "side", "shot", "approach", "start"))
+            or old["side"] != side
+            or not (a["hits"][i - 1]["time"] <= old["time"] <= new["await_support"]
+                    <= old["decision_s"] < new["decision_s"] == new["support_confirmed"]
+                    <= new["reserved_until"])
+            or not (new["decision_s"] <= new["approach"] <= new["start"]
+                    < min(g["hits"][i]["time"] for g in (a, b)))
+            or not 0 < old["samples"] < new["samples"]
+            or any(g["hits"][i+1]["side"] != 1 - side for g in (a, b))
+        ):
+            raise ValueError("Expected more observations through support and an identical approach time")
     changes = []
     for j in (0, 1):
         if not np.array_equal(ta[f"initial_{j}"], tb[f"initial_{j}"]):
@@ -73,13 +91,15 @@ def validate(a, b, ta, tb, i):
             raise ValueError("No matched motor prefix")
         start = 15 if a["handedness"][j] == "left" else 22
         columns = np.flatnonzero(altered[ticks[0]])
-        if columns.min() < start or columns.max() >= start + 7:
+        if not timing and (columns.min() < start or columns.max() >= start + 7):
             raise ValueError("First change was not confined to the striking arm")
         changes.append(float(xa[ticks[0]] * 0.0005))
     change = changes[side]
+    event = aims[0]["decision_s"] if timing else aims[0]["rescue"]["at"]
     if (
-        not np.isclose(change, aims[0]["rescue"]["at"], atol=1e-9, rtol=0.0)
+        not np.isclose(change, event, atol=1e-9, rtol=0.0)
         or changes[1 - side] <= change
+        or (timing and changes[1-side] < min(g["hits"][i]["time"] for g in (a, b)))
     ):
         raise ValueError(
             "Motor change is not synchronized to the first differing correction"
@@ -98,7 +118,7 @@ def validate(a, b, ta, tb, i):
 class Comparison:
     """Side-by-side prelude. Both cameras use the same view at every tick."""
 
-    def __init__(self, reference, candidate, number, width, aa, fps):
+    def __init__(self, reference, candidate, number, width, aa, fps, *, timing=False):
         self.i = i = number - 1
         self.info, self.data = [], []
         for folder in (reference, candidate):
@@ -109,7 +129,8 @@ class Comparison:
             with np.load(folder / "pair.npz", allow_pickle=False) as npz:
                 self.data.append(dict(npz))
         a, b = self.info
-        self.change, self.angle, self.gap = validate(a, b, *self.data, i)
+        self.timing = timing
+        self.change, self.angle, self.gap = validate(a, b, *self.data, i, timing=timing)
         self.side = a["hits"][i]["side"]
         self.hit = max(g["hits"][i]["time"] for g in self.info)
         self.net = max(g["nets"][i]["time"] for g in self.info)
@@ -129,12 +150,28 @@ class Comparison:
         self.fps = fps
         start = max(a["hits"][i - 1]["time"] + 0.02, self.change - 1.48)
         end = min(self.reply + 0.62, *(float(d["t"][-1]) for d in self.data))
-        for stop, rate in (
-            (self.change - 0.10, 0.65),
-            (self.hit + 0.08, 0.09),
-            (self.net + 0.10, 0.10),
-            (end, 0.35),
-        ):
+        if timing:
+            first = a["hits"][i-2]["time"]
+            start = max(0., first - .38)
+            self.plans = [g["aim"][i] for g in self.info]
+            self.both_start = self.plans[1]["approach"]
+            self.reply_gap = abs(a["hits"][i+1]["point"][1] - b["hits"][i+1]["point"][1])
+            periods = [
+                (self.change, 0.50),
+                (self.both_start, 0.35),
+                (self.hit + 0.08, 0.21),
+                (self.net + 0.10, 0.42),
+                (self.reply - 0.2, 0.68),
+                (end, 0.34),
+            ]
+        else:
+            periods = [
+                (self.change - 0.10, 0.65),
+                (self.hit + 0.08, 0.09),
+                (self.net + 0.10, 0.10),
+                (end, 0.35),
+            ]
+        for stop, rate in periods:
             if stop <= start:
                 raise ValueError("No time for a matched view")
             self.parts.append((start, stop, rate, len(self.frames) / fps))
@@ -175,7 +212,23 @@ class Comparison:
 
         label(38, 36, f"同一开局   /   前 {self.i} 拍相同", 22, AQUA, "bold")
         player = ("蓝方", "红方")[self.side]
-        if t < self.change:
+        if self.timing:
+            u, v = self.plans
+            if t < self.change:
+                title = f"{player}跳杀落地   ·   何时决定第 {self.i + 1} 拍？"
+            elif t < v["decision_s"]:
+                title = "左侧已选定回球   ·   右侧继续观察来球与落地支撑"
+            elif t < self.both_start:
+                title = f"右侧晚决策 {v['decision_s']-u['decision_s']:.2f} 秒   ·   确认双脚支撑"
+            elif t < self.hit:
+                title = f"两版都从 {self.both_start:.2f} 秒开始接球动作"
+            elif t < self.net:
+                title = "同一球路起手   ·   两次触球后的飞行轨迹分开"
+            elif t < self.reply:
+                title = f"第 {self.i + 1} 拍   ·   过网位置横向相差 {self.gap * 100:.1f} 厘米"
+            else:
+                title = f"第 {self.i + 2} 拍   ·   对方击球点横向相差 {self.reply_gap * 100:.1f} 厘米"
+        elif t < self.change:
             title = f"第 {self.i + 1} 拍   ·   {player}助跑起跳"
         elif t < self.hit:
             title = f"触球前约 {1000 * (self.hit - self.change):.0f} ms   ·   两版持拍臂的指令开始不同"
@@ -194,7 +247,11 @@ class Comparison:
         close = np.exp(-(((t - reach) / 0.42) ** 2))
         centre = np.r_[mid, 1.0 + (0.42 * close if side == self.side else 0.0)]
         view = (centre + np.array([1.32 * sign, -4.04, 0.82]), centre, 42.0)
-        at_net = self.hit + 0.08 <= t < self.net + 0.10
+        if self.timing:
+            # Both views must include the feet and the high contact point.
+            centre[2] = 1.25
+            view = (centre + np.array([sign * 1.5, -4.65, .67]), centre, 43.)
+        at_net = self.hit + 0.08 <= t < self.net + (0.28 if self.timing else 0.10)
         if at_net:
             centre = np.mean([g["nets"][self.i]["point"] for g in self.info], axis=0)
             view = (centre + np.array([sign * -3.95, 0.0, 0.32]), centre, 34.0)
@@ -222,7 +279,8 @@ class Comparison:
             x = 800 * j
             color = (GOLD, AQUA)[j]
             line(x + 1, 140, x + 798, 140, color, 5)
-            label(x + 33, 753, ("原补拍策略", "对打数据蒸馏后")[j], 29, color, "bold")
+            names = ("原决策时机", "落地观察策略") if self.timing else ("原补拍策略", "对打数据蒸馏后")
+            label(x + 33, 753, names[j], 29, color, "bold")
             label(
                 x + 762,
                 753,
@@ -241,10 +299,20 @@ class Comparison:
                 ("出球速度", f"{np.linalg.norm(v):.2f} m/s"),
                 ("过网横坐标", f"{pos[1]:+.3f} m"),
             )
+            reveal = (self.hit, self.hit, self.net)
+            if self.timing:
+                plan = self.plans[j]
+                decision = plan["decision_s"]
+                metrics = (
+                    ("决策时间", f"{decision:.2f} s"),
+                    ("来球观测次数", str(plan["samples"])),
+                    ("接球动作开始", f"{self.both_start:.2f} s"),
+                )
+                reveal = (decision, decision, self.both_start)
             for col, (name, value) in enumerate(metrics):
                 u = x + 34 + 253 * col
                 label(u, 818, name, 20, DIM)
-                show = t >= (self.net if col == 2 else self.hit)
+                show = t >= reveal[col]
                 label(
                     u, 863, value if show else "—", 28, INK if show else DIM, "digits"
                 )

@@ -353,6 +353,7 @@ class Exchange:
     ):
         self.handoff_delay = handoff_delay
         self.release_ticks = 0
+        self.observe_only = False
         self.reaction = 0.047
         self.sensor = sensor
         self.seed = seed
@@ -422,7 +423,9 @@ class Exchange:
             if allowance and count >= 2:
                 from .g1_cycle_reengage import opportunity
 
-                tick, free = opportunity(p, k // 20, allowance)
+                tick, free = opportunity(p, k // 20, allowance, observe_only=self.observe_only)
+                if self.observe_only:
+                    entry["observe_only"] = True
                 if tick > k // 20:
                     entry.setdefault("await_support", now)
                     self.trigger = tick
@@ -817,6 +820,7 @@ def point(players, opening, homes, seed, args, save=False):
         handoff_delay=getattr(args, "handoff_delay", 0),
     )
     coach.release_ticks = getattr(args, "release_ticks", 0)
+    coach.observe_only = getattr(args, "observe_only", False)
     if not isinstance(coach.release_ticks, int) or not 0 <= coach.release_ticks <= 60:
         raise ValueError("Recovery allowance must be 0 to 60 ticks")
     coach.reaction = getattr(args, "reaction", 0.047)
@@ -1009,6 +1013,8 @@ if __name__ == "__main__":
     p.add_argument("--followup-rescue", type=Path, help="Wrist student after this player's first stroke")
     p.add_argument("--timing-policy", type=Path, help="Learn when to shorten the post-landing hold")
     p.add_argument("--timing-min", type=float, default=0.1)
+    p.add_argument("--observe-only", action="store_true",
+                   help="Match the timing policy's observation window but preserve the full prior stroke")
     p.add_argument("--decision-policy", type=Path, help="Rank movements and shots with paired outcomes")
     p.add_argument("--decision-scale", type=float, default=0.0)
     p.add_argument("--decision-recovery", action="store_true", help="Rerank only after a previous movement")
