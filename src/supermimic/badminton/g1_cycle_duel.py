@@ -254,6 +254,29 @@ def adjust_prior(prior, scores, gain):
     return prior + (3.25 * np.tanh(gain * delta / 3.25)).astype(prior.dtype)
 
 
+def motion_offers(ranked, routes, extra=0):
+    """Retain top aim proposals and offer the best omitted movement per goal.
+
+    One motor sequence can have many target locations. The learned actor
+    still decides among all available actions, including its original set.
+    """
+    if not 1 <= routes <= 12 or int(extra) != extra or not 0 <= extra <= 16:
+        raise ValueError("Invalid proposal budget")
+    result = ranked[:routes]
+    if not extra or len(result) == len(ranked):
+        return result
+    seen = {plan[0][2] for plan in result}
+    for plan in ranked[routes:]:
+        key = plan[0][2]
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(plan)
+        if len(result) >= routes + extra:
+            break
+    return result
+
+
 class DuelNet(nn.Module):
     """A set of offers of variable size, with a shared value baseline."""
 
@@ -334,7 +357,7 @@ class Duel:
             if now is None or elapsed is None:
                 raise ValueError("Ranked intentions require observation timing")
             ranked = p.rally.ranked(p, int(p.hand == "right"), choices, now, elapsed)
-            plans = ranked[: self.routes] or None
+            plans = motion_offers(ranked, self.routes, getattr(p, "extra_motions", 0)) or None
         if plans:
             selected = [entry[0] for entry in plans]
         else:
@@ -355,7 +378,10 @@ class Duel:
         support = None
         readiness = getattr(p, "readiness_model", None)
         chain = readiness is not None and p.latest is not None
-        if getattr(p, "log_support", False) or chain:
+        rerank = getattr(p, "decision_model", None) is not None and not self.collect
+        if rerank and p.decision_recovery:
+            rerank = p.latest is not None
+        if getattr(p, "log_support", False) or chain or rerank:
             from .g1_cycle_readiness import inputs
 
             support = inputs(p, now, selected, x)
@@ -375,13 +401,21 @@ class Duel:
                 dict(state=x, prior=prior, choice=k, logp=float(np.log(prob[k])), value=float(value))
             )
         else:
+            if rerank:
+                original = int(logits.argmax())
+                logits, difference = p.decision_model.score(support, logits, prior, p.decision_scale)
             k = self.draw(logits)
+            probe = getattr(self, "intervention", None)
+            if probe is not None:
+                k = probe(p, rival, now, selected, x, prior, logits.numpy(), request, k)
         if use_memory:
             self.previous.append(x[k, :WIDTH].copy())
             del self.previous[:-2]
         rank, angle = divmod(k, len(DIRECTIONS))
         target = dict(style="duel", predicted_landing=end[k, :2], predicted_net_height=float(end[k, 3]))
         audit = dict(duel_alternatives=len(logits), duel_rank=rank, duel_steer=angle)
+        if rerank:
+            audit.update(decision_switch=k != original, decision_gain=float(difference[k]))
         if support is not None and getattr(p, "log_support", False):
             audit["support_input"] = support[k].copy()
         if chain:

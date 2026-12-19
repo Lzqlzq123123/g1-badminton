@@ -162,9 +162,149 @@ def continue_run(seed, feedback, initial, hits, span, loops):
     return proposal, result["K"], report
 
 
+def bounded_offset(delta, radius, adaptive):
+    """Reduce only the spatial increment when a shorter run leaves less time for it."""
+    step = np.asarray(delta, dtype=float)
+    if (not np.isfinite(radius) or radius <= 0 or step.shape != (2,) or not np.isfinite(step).all()):
+        raise ValueError("Invalid running phase or target")
+    distance = np.linalg.norm(step)
+    if adaptive and distance > radius:
+        return step * (radius / distance)
+    if distance > radius + 0.001:
+        raise ValueError(f"Requested displacement exceeds running phase {radius}")
+    return step
+
+
+class ApproachCost:
+    """One-sided progress cost before the swing, in addition to capture cost.
+
+    The optimizer may change the step timing, torso and arm reach. Evaluation
+    uses actual push-off times, never this reference tick or planned distance.
+    """
+
+    def __init__(self, rest_cost, q, at, distance, scale=.012):
+        if q.ndim != 2 or q.shape[1] != 36 or not 2 <= at < len(q) or scale <= 0:
+            raise ValueError("Invalid preparation reference")
+        axis = q[at, :2] - q[0, :2]
+        travel = np.linalg.norm(axis)
+        if travel < .15 or not 0. < distance < 2.0:
+            raise ValueError("Need a nontrivial run and an achievable distance")
+        self.base, self.at = rest_cost, at
+        self.axis = axis / travel
+        self.target = float(q[0, :2] @ self.axis + distance)
+        self.weight = 1. / scale**2
+
+    def __call__(self, start, X, H=None, grad=None):
+        cost = self.base(start, X, H, grad)
+        j = self.at - start
+        if not 0 <= j < X.shape[-2]:
+            return cost
+        residual = np.minimum(0., X[..., j, :2] @ self.axis - self.target)
+        cost[..., j] += self.weight * residual**2
+        if H is not None and residual < 0.:
+            grad[j, :2] += self.weight * residual * self.axis
+            H[j, :2, :2] += self.weight * np.outer(self.axis, self.axis)
+        return cost
+
+
+class WristReserve:
+    """Offline one-sided costs for stopping the striking wrist after impact.
+
+    Penalize current pose and a local velocity projection symmetrically.
+    Include their mixed derivative in the DDP quadratic. No clipping of
+    encoders or modification of the simulated mechanical stops is used.
+    """
+
+    def __init__(self, hand, limits, clearance, lead=.015, scale=.043):
+        if hand not in ("left", "right") or not (0 < clearance < 1. and 0 < lead < .04 and scale > 0):
+            raise ValueError("Expected a controlled hand and positive wrist margin")
+        start = 19 if hand == "left" else 26
+        self.motors = np.arange(start, start + 3)
+        if limits.shape != (29, 2) or not np.isfinite(limits).all():
+            raise ValueError("Need joint ranges for all motors")
+        pad = clearance * np.array([1., .32, .32])
+        self.low = limits[self.motors, 0] + pad
+        self.high = limits[self.motors, 1] - pad
+        if np.any(self.low >= self.high):
+            raise ValueError("Margin would remove the whole wrist range")
+        self.lead, self.weight = lead, 1. / scale**2
+
+    def __call__(self, X, H=None, grad=None):
+        if X.ndim < 2 or X.shape[-1] != 71 or (H is None) != (grad is None):
+            raise ValueError("Invalid state or local derivative buffers")
+        i, v = self.motors + 6, self.motors + 41
+        total = np.zeros(X.shape[:-1])
+        for lag in (0., self.lead):
+            at = X[..., i + 1] + lag * X[..., v + 1]
+            delta = at - np.clip(at, self.low, self.high)
+            total += self.weight * np.square(delta).sum(-1)
+            if H is not None:
+                err = self.weight * delta.reshape(-1, 3)
+                active = self.weight * (err != 0.)
+                # As in Objective.quadratic, differentiate half the cost.
+                grad[:, i] += err
+                grad[:, v] += lag * err
+                H[:, i, i] += active
+                H[:, v, v] += lag**2 * active
+                H[:, i, v] += lag * active
+                H[:, v, i] += lag * active
+        return total
+
+
+def opposite_seed(doc, b):
+    """Reflect an offline DDP initial guess to fit the other G1 from scratch.
+
+    World X changes across the net, local Y changes between the two arms.
+    Angular velocity uses the corresponding axial-vector map, in body frame.
+    The returned arrays are never installed on a live player. A new forward
+    solve and independent nonlinear probes are required for the other plant.
+    """
+    hand = doc["hand"]
+    if hand not in ("left", "right") or doc["side"] != ("near" if hand == "left" else "far"):
+        raise ValueError("Need a known G1 and its home court")
+    idx = np.r_[6:12, 0:6, 12:15, 22:29, 15:22]
+    leg = [1, -1, -1, 1, 1, -1]
+    arm = [1, -1, -1, 1, -1, 1, -1]
+    sign = np.array(leg * 2 + [-1, -1, 1] + arm * 2)
+    tangent = np.r_[0:6, idx + 6]
+    axis = np.r_[-1, 1, 1, -1, 1, -1, sign]
+    if b["q"].shape[1:] != (36,) or b["K"].shape[1:] != (29, 70):
+        raise ValueError("Expected G1 positions and local feedback")
+    out = {k: x.copy() for k, x in b.items()}
+    q = out["q"]
+    q[:, 0] *= -1
+    q[:, 3:7] = q[:, [6, 5, 4, 3]] * [1, -1, -1, 1]
+    q[:, 7:] = q[:, idx + 7] * sign
+    for key in ("v", "warm", "recoil"):
+        out[key][...] = b[key][..., tangent] * axis
+    for key in ("ctrl", "standing"):
+        out[key][...] = b[key][..., idx] * sign
+    for key in ("K", "rest_gain"):
+        gain = b[key][..., idx, :][..., np.r_[tangent, tangent + 35]]
+        out[key][...] = gain * sign[:, None] * np.tile(axis, 2)
+    out["hits"][:, [1, 4]] *= -1
+    meta = dict(
+        hand="right" if hand == "left" else "left",
+        side="far" if hand == "left" else "near",
+        lead=doc["lead"],
+        follow=doc["follow"],
+    )
+    for k in ("home", "finish_home", "point", "incoming", "outgoing"):
+        if k in doc:
+            meta[k] = [-doc[k][0], *doc[k][1:]]
+    return meta, out
+
+
 def reshape(folder, name, delta, args):
     b = dict(np.load(folder / "control.npz"))
     doc = json.loads((folder / "metrics.json").read_text())
+    if not name.endswith("_" + doc["hand"]):
+        if not getattr(args, "opposite", False):
+            raise ValueError("Cross-side fitting must be explicitly enabled")
+        doc, b = opposite_seed(doc, b)
+        if not name.endswith("_" + doc["hand"]):
+            raise ValueError("No target hand for this solve")
+        doc["opposite_seed"] = str(folder)
     sim, d, w = plant(doc["hand"], args.threads)
     k = doc["lead"]
     shorten = getattr(args, "shorten", 0)
@@ -174,8 +314,8 @@ def reshape(folder, name, delta, args):
         k += extra
         doc["lead"] = k
     shape, radius = profile(b["q"][:-1, 2], k, 0)
-    if radius <= 0.0 or np.linalg.norm(delta) > radius + 0.001:
-        raise ValueError(f"{name} displacement exceeds running phase {radius}")
+    requested = delta
+    delta = bounded_offset(delta, radius, getattr(args, "fit_step", False))
     q0, _ = equilibrium(sim.m, w, doc["hand"], doc["home"])
     carry = getattr(args, "carry", 0.0)
     height = getattr(args, "height", 0.0)
@@ -188,21 +328,30 @@ def reshape(folder, name, delta, args):
     if getattr(args, "turn", False):
         arm = b["q"][k, :2] - b["q"][0, :2]
         length = np.linalg.norm(arm)
-        if length <= args.radius:
+        chord = np.linalg.norm(delta) if getattr(args, 'fit_step', False) else args.radius
+        if length <= chord:
             raise ValueError("Pivot requires a run before impact")
-        turn = np.copysign(2.0 * np.arcsin(0.5 * args.radius / length), delta[1] * arm[0])
+        turn = np.copysign(2.0 * np.arcsin(0.5 * chord / length), delta[1] * arm[0])
         pivot(desired["q"][:-1], desired["v"][:-1], shape, turn)
         delta = desired["q"][k, :2] - b["q"][k, :2]
     else:
-        displace(desired["q"], desired["v"], shape, k, delta, carry)
+        share = getattr(args, "body_share", 1.)
+        displace(desired["q"], desired["v"], shape, k, delta * share, carry)
     desired["hits"][k, 3] += height
     desired["hits"][k, 1:3] += delta
     obj = refine_prior(
         sim, desired, effort=args.effort, terminal=39.0, racket=args.racket, pose=args.pose, rate=0.96
     )
     obj.body_cost = BodyCost(sim, args.joint, 1.7, 2.7, 0.84, limb=0.012)
+    reserve = getattr(args, "wrist_reserve", 0.)
+    if reserve:
+        obj.passage_cost = WristReserve(doc["hand"], sim.m.jnt_range[1:], reserve)
     p = SimpleNamespace(home=home, m=sim.m, mot=w, nom=b["q"], free=n)
     install(SimpleNamespace(p=p, obj=obj, model=sim), args.capture, 26)
+    distance = getattr(args, "run_target", 0.)
+    if distance:
+        run_tick = k - getattr(args, "swing_ticks", 20)
+        obj.visual_cost = ApproachCost(obj.visual_cost, b["q"], run_tick, distance)
     # Warm start on the previous feasible dynamics. The costs and derivatives
     # see the shifted target while the integrator sees only motor commands.
     seed = SimpleNamespace(
@@ -252,6 +401,14 @@ def reshape(folder, name, delta, args):
     doc["path"] = dict(
         source=str(folder), delta=delta.tolist(), achieved=disp.tolist(), error=err.tolist(), history=hist
     )
+    if getattr(args, "fit_step", False):
+        doc["path"].update(requested_delta=requested.tolist(), step_limit=radius)
+    if distance:
+        doc["path"].update(run_target=distance, run_tick=run_tick)
+    if getattr(args, "body_share", 1.) != 1.:
+        doc["path"]["body_share"] = args.body_share
+    if reserve:
+        doc["path"]["wrist_reserve_rad"] = reserve
     if continuation is not None:
         doc["path"]["continuation"] = continuation
     if shorten:
@@ -292,7 +449,7 @@ def solve(inputs):
             same = (
                 path.get("direction") == float(np.sign(offset[1]))
                 if getattr(args, "turn", False)
-                else np.allclose(path["delta"], offset)
+                else np.allclose(path.get("requested_delta", path["delta"]), offset)
             )
             if Path(path["source"]) != src or not same:
                 raise ValueError("Incompatible previous example")
@@ -323,6 +480,15 @@ def validate(args):
         raise ValueError("Choose one time adjustment")
     if not 0 <= getattr(args, "lengthen", 0) <= 18 or not 0 <= getattr(args, "shorten", 0) <= 18:
         raise ValueError("Use up to 18 ticks per stage")
+    if not 0. <= getattr(args, "run_target", 0.) < 2. or not 1 <= getattr(args, "swing_ticks", 20) <= 55:
+        raise ValueError("Invalid pre-swing distance or time")
+    if not 0. <= getattr(args, "body_share", 1.) <= 1. or (
+            getattr(args, "body_share", 1.) != 1. and (getattr(args, "turn", False) or getattr(args, "carry", 0.))):
+        raise ValueError("Use partial body shifts only with a stationary finish target")
+    if not 0. <= getattr(args, "wrist_reserve", 0.) < 1.:
+        raise ValueError("Invalid wrist reserve")
+    if getattr(args, "opposite", False) and args.extend:
+        raise ValueError("Use a direction on the target side for an opposite seed")
     if getattr(args, "turn", False) and (args.extend or not set(args.directions) <= {2, 6}):
         raise ValueError("Use --turn with lateral directions 2 and/or 6")
     carry, height = getattr(args, "carry", 0.0), getattr(args, "height", 0.0)
@@ -341,7 +507,7 @@ def validate(args):
             raise ValueError("Hand mismatch for " + src.name)
         with np.load(src / "control.npz") as control:
             _, radius = profile(control["q"][:-1, 2], doc["lead"], 0)
-            if args.radius > radius + 0.001:
+            if radius <= 0 or (not getattr(args, "fit_step", False) and args.radius > radius + 0.001):
                 raise ValueError("Step exceeds running phase of " + src.name)
 
 
@@ -358,6 +524,9 @@ def main(args):
     jobs = []
     for src in args.skills:
         key, hand = src.name.rsplit("_", 1)
+        if getattr(args, "opposite", False):
+            hand = "right" if hand == "left" else "left"
+            key += "cross"
         if args.extend:
             doc = json.loads((src / "metrics.json").read_text())
             ray = np.asarray(doc["path"]["delta"])
@@ -386,6 +555,11 @@ if __name__ == "__main__":
     p.add_argument("--skills", nargs="+", type=Path, required=True)
     p.add_argument("--directions", nargs="+", type=int, default=[0, 4, 2, 6])
     p.add_argument("--extend", action="store_true")
+    p.add_argument("--run-target", type=float, default=0., help="Minimum approach progress in the teacher cost")
+    p.add_argument("--swing-ticks", type=int, default=20, help="Set the progress objective this far before contact")
+    p.add_argument("--body-share", type=float, default=1., help="Fraction of shifted racket target in torso prior")
+    p.add_argument("--wrist-reserve", type=float, default=0., help="Soft roll braking margin, in radians")
+    p.add_argument("--opposite", action="store_true", help="Use opposite-side motion as an offline DDP seed")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--stages", type=int, default=1)
     p.add_argument(
@@ -422,6 +596,10 @@ if __name__ == "__main__":
         "--lengthen", type=int, default=0, help="Add 10 ms ticks to a longer sprint before the swing"
     )
     p.add_argument("--radius", type=float, default=0.15)
+    p.add_argument(
+        "--fit-step", action="store_true", default=argparse.SUPPRESS,
+        help="Cap each displacement by the available running phase after retiming",
+    )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--threads", type=int, default=5)

@@ -83,7 +83,10 @@ def valid_starts(q, v):
 class TransferStarts:
     """Draw by receiving hand. Any independent next stroke can be requested."""
 
-    def __init__(self, folders, bank, device, share):
+    def __init__(self, folders, bank, device, share, priority=0.0):
+        if not 0. <= priority <= 1.:
+            raise ValueError("Invalid probability of sampling a difficult start")
+        self.priority = priority
         hands = {name.rsplit("_", 1)[-1] for name in bank.names}
         if len(hands) != 1 or not hands <= {"left", "right"} or not 0.0 < share <= 1.0:
             raise ValueError("Need one receiving hand and a positive sampling share")
@@ -114,12 +117,26 @@ class TransferStarts:
             train: torch.as_tensor(np.vstack(arrays), device=device, dtype=torch.float32)
             for train, arrays in parts.items()
         }
+        if priority:
+            # Emphasize positions and velocities that would produce the
+            # greatest errors over the next quarter second. Never sample
+            # by whether a subsequent swing hit, missed or resulted in a fall.
+            train = self.batch[True]
+            pos = torch.linalg.vector_norm(train[:, :2], dim=1)
+            speed = torch.linalg.vector_norm(train[:, 36:39], dim=1)
+            spin = torch.linalg.vector_norm(train[:, 39:42], dim=1)
+            stress = pos + .25 * speed + .035 * spin
+            self.hard = stress.topk((len(train) + 3) // 4).indices
         print("transferred starts", hand, {k: len(v) for k, v in self.batch.items()}, flush=True)
 
     def reset(self, q, v, ix, rng, training):
         data = self.batch[training]
         use = torch.randint(len(data), (len(q),), generator=rng, device=q.device)
         mask = torch.rand(len(q), generator=rng, device=q.device) < self.share
+        if training and self.priority:
+            rare = torch.rand(len(q), generator=rng, device=q.device) < self.priority
+            select = torch.randint(len(self.hard), (len(q),), generator=rng, device=q.device)
+            use = torch.where(rare, self.hard[select], use)
         x = data[use]
         # 'q' has already been initialized to this episode's standing pose.
         # No live state is ever modified during an exchange.

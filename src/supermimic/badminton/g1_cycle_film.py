@@ -101,6 +101,59 @@ class OverlayEnd(Overlay):
             super().shuttle(im, mat, t, b)
 
 
+def sequence_cues(info, report, index):
+    """Require measured events on consecutive turns by the same player."""
+    i = index - 1
+    hits, cycles, decisions = report["strokes"], info["cycles"], info["aim"]
+    if not 0 <= i < min(len(hits), len(cycles), len(decisions)) - 2:
+        raise ValueError("A recovery sequence needs three recorded hits")
+    first, middle, last = hits[i : i + 3]
+    a, b, c = decisions[i : i + 3]
+    side = first["side"]
+    if not (
+        a["side"] == c["side"] == last["side"] == side
+        and b["side"] == middle["side"] == 1 - side
+        and cycles[i]["bilateral_cycle"]
+        and cycles[i + 1].get("legal")
+        and cycles[i + 2].get("legal") and cycles[i + 2].get("stable")
+        and 0 < c.get("recovered_ticks", 0) <= 60
+        and "support_confirmed" in c and "reserved_until" in c
+    ):
+        raise ValueError("Unverified jump, early approach or return")
+    approach = c.get("approach", c["start"])
+    saved = c["recovered_ticks"] * 10
+    if (
+        abs((c["reserved_until"] - approach) * 1000 - saved) > 1e-5
+        or abs(c["reserved_until"] - a["free"]) > 1e-6
+        or not first["time"] < middle["time"] < last["time"]
+    ):
+        raise ValueError("Inconsistent handoff clock")
+    times = np.array([
+        a.get("approach", a["start"]), first["jump"]["takeoff_s"], first["time"],
+        first["jump"]["landing_s"], c["support_confirmed"], approach, last["time"],
+    ], dtype=float)
+    if not np.isfinite(times).all() or np.any(np.diff(times) < 0):
+        raise ValueError("Invalid recovery event order")
+    return side, times, saved
+
+
+def milestones(im, t, times, side):
+    """Progress strip for a single same-side close-up. Clocks are in sim seconds."""
+    draw = ImageDraw.Draw(im, "RGBA")
+    s = im.width / 1920
+    draw.rounded_rectangle(tuple(round(a * s) for a in (574, 934, 1412, 1028)), radius=round(10 * s), fill=PANEL)
+    active = np.searchsorted(times, t + 1.0e-8, side="right") - 1
+    for i, label in enumerate(("助跑", "起跳", "扣杀", "着地", "站稳", "接步", "回球")):
+        x = 645 + 116 * i
+        ink = LIME if i == active else ICE if i < active else SLATE
+        draw.text((x * s, 961 * s), label, font=font(round(24*s), "bold"), fill=ink, anchor="mm")
+        draw.text((x * s, 1001 * s), f"{times[i]:.2f}", font=font(round(25*s), "digits"),
+                  fill=ink, anchor="mm")
+        color = LIME if i == active else ACCENT[side] if i < active else (58, 79, 96)
+        draw.rounded_rectangle(tuple(round(a*s) for a in (x-47, 979, x+47, 983)),
+                               radius=round(2*s), fill=color)
+
+
 def render(args):
     source = args.source
     audit = source.with_name(source.name + "_audit")
@@ -122,13 +175,23 @@ def render(args):
         extend(trace, info, report, data)
     w = args.width
     h = w * 9 // 16
-    engine = Render(w, h, info["handedness"], args.aa)
+    reference = getattr(args, "compare_wrist", None)
+    comparison = None
+    if reference:
+        from .g1_cycle_wristfilm import Comparison
+
+        comparison = Comparison(reference, source, args.compare_index, w, args.aa, args.fps)
     overlay = OverlayEnd(w, h, trace, info, "physical")
     overlay.measured = Motion(data)
     overlay.ground = info["duration"]
     camera = Rig(trace)
     end = float(trace["t"][-1])
     segments = [(0.0, end, 1.0, args.view)]
+    recovery = getattr(args, "recovery_sequence", 0)
+    if recovery:
+        side, times, saved = sequence_cues(info, report, recovery)
+        segments.append((max(0., times[0] - 0.12), min(end, times[-1] + 0.59),
+                         args.rate, f"tracking{side}"))
     clips = ([args.close] if args.close else []) + getattr(args, "more_close", [])
     for index in clips:
         if not 1 <= index <= len(report["strokes"]):
@@ -139,15 +202,26 @@ def render(args):
         segments.append((start, stop, args.rate, f"tracking{shot['side']}"))
     frames = []
     audio = []
-    for a, b, rate, cam in segments:
+    for part, (a, b, rate, cam) in enumerate(segments):
         audio.append((a, b, rate, len(frames) / args.fps))
-        frames.extend((a + t, cam, rate) for t in timeline(b - a, args.fps, rate))
+        frames.extend((a + t, cam, rate, part) for t in timeline(b - a, args.fps, rate))
     args.out.parent.mkdir(exist_ok=True, parents=True)
     with TemporaryDirectory() as scratch:
         wav = Path(scratch) / "audio.wav"
-        wavfile.write(wav, 48000, soundtrack(info, audio, len(frames) / args.fps))
+        music = soundtrack(info, audio, len(frames) / args.fps)
+        if comparison is not None:
+            music = np.concatenate([comparison.audio(), music])
+        wavfile.write(wav, 48000, music)
         with subprocess.Popen(encoder(w, h, args.fps, wav, args.out), stdin=subprocess.PIPE) as proc:
-            for i, (t, cam, rate) in enumerate(frames):
+            if comparison is not None:
+                for j, (t, rate) in enumerate(comparison.frames):
+                    proc.stdin.write(comparison.frame(t, rate).tobytes())
+                    if j % 120 == 0:
+                        print("compare", j, len(comparison.frames), flush=True)
+                del comparison
+            # Create the main GL context after any side-by-side rendering.
+            engine = Render(w, h, info["handedness"], args.aa)
+            for i, (t, cam, rate, part) in enumerate(frames):
                 x, b = sample(trace, t)
                 view = camera.camera(t, cam)
                 if cam.startswith("tracking"):
@@ -163,7 +237,13 @@ def render(args):
                     label = "球已落地  ·  制动回稳"
                 elif rate != 1.0:
                     label = "同一回合  ·  动作慢放"
+                if recovery and part == 1:
+                    player = ("蓝方", "红方")[side]
+                    detail = f"提前 {saved} ms 接步" if t >= times[5] else "跳杀后衔接下一拍"
+                    label = f"{player}  ·  {detail}"
                 im = overlay.apply(image, projection, t, b, rate, label)
+                if recovery and part == 1:
+                    milestones(im, t, times, side)
                 proc.stdin.write(im.tobytes())
                 if i % 240 == 0:
                     print(i, len(frames), flush=True)
@@ -183,8 +263,14 @@ if __name__ == "__main__":
     p.add_argument(
         "--more-close", type=int, action="append", default=[], help="Add another measured slow-motion stroke"
     )
+    p.add_argument(
+        "--recovery-sequence", type=int, default=0,
+        help="First hit number of a verified jump, early approach and same-side return",
+    )
     p.add_argument("--rate", type=float, default=0.5)
     p.add_argument("--view", default="auto")
+    p.add_argument("--compare-wrist", type=Path, help="Matched original before changing follow-up wrists")
+    p.add_argument("--compare-index", type=int, default=5, help="One-based shot for wrist comparison")
     p.add_argument(
         "--show-fall", action="store_true", help="Allow a labelled failure that terminates at the fall"
     )

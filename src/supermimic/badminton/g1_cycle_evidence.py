@@ -95,7 +95,30 @@ def values(row, match):
     return [within if k == "cycle_01" else bool(row.get(k)) for k in TRIAL]
 
 
-def paired(reference, result, *, samples=4000, seed=4187):
+SEQUENCES = (
+    "games_after_run",
+    "games_after_jump",
+    "games_repeat_jump",
+    "games_after_jump_stable",
+)
+
+
+def sequence_values(game):
+    """Count a complete sequence at most once per launch, including misses in the denominator."""
+    from .g1_cycle_chains import count
+
+    stats = count([game])
+    recovered = stats["after_jump"]["games_with_return"]
+    finished = game["stable"] and game.get("fault") in ("ground", "net", "double_hit")
+    return [
+        stats["after_run"]["games_with_return"],
+        recovered,
+        bool(stats["after_jump"]["jump_again"]),
+        recovered and finished,
+    ]
+
+
+def paired(reference, result, *, samples=4000, seed=4187, sequences=False):
     if not reference or not result or samples <= 0:
         raise ValueError("Empty comparison")
     base, new = ({key(r): r for r in rows} for rows in (reference, result))
@@ -103,6 +126,10 @@ def paired(reference, result, *, samples=4000, seed=4187):
         raise ValueError("Expected the same unique set of launch IDs in both runs")
     match = "nets" in reference[0]
     labels = MATCH if match else TRIAL
+    if sequences:
+        if not match:
+            raise ValueError("Sequences require full games")
+        labels += SEQUENCES
     groups = defaultdict(list)
     for k, a in base.items():
         b = new[k]
@@ -110,7 +137,8 @@ def paired(reference, result, *, samples=4000, seed=4187):
             raise ValueError("Cannot mix one-shot tests with rallies")
         if any(a.get(field) != b.get(field) for field in INITIAL):
             raise ValueError("Physical initial conditions differ for " + str(k))
-        groups[k[0]].append([values(a, match), values(b, match)])
+        both = [values(row, match) + (sequence_values(row) if sequences else []) for row in (a, b)]
+        groups[k[0]].append(both)
     sizes = np.array([len(g) for g in groups.values()])
     totals = np.array([np.sum(g, axis=0, dtype=np.int64) for g in groups.values()])
     delta = totals[:, 1] - totals[:, 0]
@@ -143,8 +171,11 @@ if __name__ == "__main__":
     p.add_argument("--out", type=Path)
     p.add_argument("--samples", type=int, default=4000)
     p.add_argument("--seed", type=int, default=4187)
+    p.add_argument("--sequences", action="store_true", help="Include next-return outcomes per opening")
     a = p.parse_args()
-    summary = paired(read(a.reference), read(a.candidate), samples=a.samples, seed=a.seed)
+    summary = paired(
+        read(a.reference), read(a.candidate), samples=a.samples, seed=a.seed, sequences=a.sequences
+    )
     content = json.dumps(summary, indent=2, allow_nan=False)
     if a.out:
         with a.out.open("x") as stream:

@@ -146,6 +146,22 @@ class Landing:
         return name in keys and tick >= at + lag
 
 
+def preparation_credit(at, lead, release, q, v, sole, home):
+    """Dense support proxy just before the *next* stroke can use the motors.
+
+    The extra post-rollout tail is intentionally excluded. The independent
+    match grader still requires measured bilateral force and a stable window.
+    """
+    active = (at >= lead + 50) & (at >= release - 60) & (at < release)
+    position = (q[:, :2] - home).square().sum(1) / 0.15**2
+    speed = v[:, :3].square().sum(1) / 0.24**2
+    turn = v[:, 3:6].square().sum(1) / 2.2**2
+    lean = q[:, 4:6].square().sum(1) / 0.12**2
+    height = ((q[:, 2] - 0.56) / 0.13).clamp(0., 1.)
+    feet = (1.0 - (sole.amax(1) - 0.003).clamp_min(0.) / 0.025).clamp_min(0.)
+    return active * feet * height / (1.0 + position + speed + turn + lean)
+
+
 class Course(Arena):
     def __init__(self, args):
         self.supports = None
@@ -191,15 +207,17 @@ class Course(Arena):
         from .g1_cycle_curriculum import RunningField, SupportStarts
 
         if getattr(args, "support_data", None):
-            sampler = SupportStarts
+            params = (args.support_data, bank, self.device, args.support_share)
             if getattr(args, "transfer_support", False):
                 from .g1_cycle_starts import TransferStarts
 
-                sampler = TransferStarts
-            self.supports = sampler(args.support_data, bank, self.device, args.support_share)
+                self.supports = TransferStarts(*params, priority=getattr(args, "transfer_priority", 0.))
+            else:
+                self.supports = SupportStarts(*params)
         if getattr(args, "field", None):
             self.field = RunningField(args.field, bank, self.device, args.field_scale, args.field_feedback)
         self.readiness = getattr(args, "readiness", 0.0)
+        self.preparation = getattr(args, "preparation", 0.0)
         self.agility = getattr(args, "agility", 0.0)
         if self.agility:
             import warp as wp
@@ -491,6 +509,13 @@ class Course(Arena):
             support = (1.0 - sole.amax(dim=1).clamp_min(0.0) / 0.025).clamp_min(0.0)
             settle = brake * support / (1.0 + run.square() / 0.17**2)
             r += self.agility * (0.008 * before * fast + 0.95 * swing + 0.016 * settle)
+            if self.preparation:
+                home = self.bank.finish[self.idx]
+                if self.choice is not None:
+                    home = home + self.choice.translation
+                release = self.end - self.args.tail
+                early = preparation_credit(at, self.lead, release, self.q, self.v, sole, home)
+                r += self.preparation * 0.055 * early
         if self.readiness:
             # Learn to start the next run without requiring ideal feet or
             # compensating for a previous landing via a pose reset.
@@ -807,6 +832,8 @@ def save_due(updates, interval, evaluating):
 
 
 def train(args):
+    if getattr(args, "transfer_priority", 0.) and not getattr(args, "transfer_support", False):
+        raise ValueError("Priority requires transferred starts")
     if getattr(args, "transfer_support", False) and not args.support_data:
         raise ValueError("Transferred starts require measured support batches")
     cadence = getattr(args, "save_every", 1)
@@ -826,6 +853,9 @@ def train(args):
         raise ValueError(
             "Use a decision tick after the delay, aligned to the policy period, no later than 200 ms"
         )
+    early = getattr(args, "preparation", 0.0)
+    if not 0.0 <= early <= 5.0 or (early and not args.agility):
+        raise ValueError("Use a preparation reward in [0, 5] with a positive agility term")
     learn_routes = getattr(args, "train_routes", False)
     bonus = getattr(args, "movement_bonus", 0.0)
     if not 0 <= bonus <= 4 or (bonus and not learn_routes):
@@ -1077,6 +1107,10 @@ if __name__ == "__main__":
         help="Start from between-stroke tracking errors pooled by hand and split by game",
     )
     p.add_argument(
+        "--transfer-priority", type=float, default=0.,
+        help="Extra probability of using the upper quartile of support errors in training only",
+    )
+    p.add_argument(
         "--recovery-pairs",
         action="store_true",
         help="Explore opposite perturbations from the same post-impact state",
@@ -1107,6 +1141,7 @@ if __name__ == "__main__":
         "--resume-exploration", type=float, help="One-time multiplier of the loaded policy standard deviation"
     )
     p.add_argument("--readiness", type=float, default=0.0)
+    p.add_argument("--preparation", type=float, default=0.0, help="Reward support before motor release")
     p.add_argument("--field", type=Path)
     p.add_argument("--field-scale", type=float, default=0.80)
     p.add_argument("--field-feedback", type=float, default=0.45)

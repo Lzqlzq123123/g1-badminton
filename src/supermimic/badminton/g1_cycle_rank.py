@@ -301,12 +301,18 @@ class Preference:
         self.members = []
         lookup = {k: i for i, k in enumerate(d["names"])}
         self.index = np.asarray([lookup.get(k, len(lookup)) for k in names], dtype=np.int64)
-        self.stride = d.get("stride")
+        self.stride = self.training_stride = d.get("stride")
+        self.stride_index = self.index
         self.share, self.limit = share, limit
         for state in d["states"]:
             model = RankNet(len(lookup), d["width"], d["hidden"])
             model.load_state_dict(state)
             self.members.append(model.eval())
+
+    def infer_strides(self, player):
+        from .g1_cycle_stride import infer
+
+        self.stride_index, self.stride = infer(player, self.index, self.training_stride)
 
     @torch.inference_mode()
     def apply(self, prior, x, ii):
@@ -315,7 +321,8 @@ class Preference:
         if self.stride is not None:
             from .g1_cycle_stride import inputs
 
-            u = torch.cat([u, inputs(x, keys, self.stride)], 1)
+            strides = torch.as_tensor(self.stride_index[ii])
+            u = torch.cat([u, inputs(x, strides, self.stride)], 1)
         predictions = torch.stack([net(u, keys).sigmoid() for net in self.members]).mean(0).numpy()
         return blend(prior, predictions, self.share, self.limit)
 

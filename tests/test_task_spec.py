@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
-from unittest.mock import MagicMock
 
 import torch
 
+from supermimic.representations import GenCoordRepresentation
 from supermimic.tasks.task_spec import (
   TasksCfg,
   make_velocity_task,
@@ -157,7 +157,7 @@ class TestInferenceHelpers:
 
 class TestResolveTaskSpecs:
   def test_motion_and_velocity(self):
-    rep = MagicMock()
+    rep = GenCoordRepresentation(num_joints=29, default_joint_pos=torch.zeros(29))
     specs = resolve_task_specs(TasksCfg(), rep, num_goals=87)
     names = [s.name for s in specs]
     assert names == ["motion", "velocity"]
@@ -165,3 +165,11 @@ class TestResolveTaskSpecs:
     assert specs[0].goal_dim == 57
     assert specs[1].goal_dim == 3
     assert specs[1].raw_goal_dim == 3
+
+
+  def test_spatial_motion_keeps_relative_position_targets(self):
+    rep = GenCoordRepresentation(num_joints=29, default_joint_pos=torch.zeros(29))
+    rep.spatial_tracking = True
+    motion, velocity = resolve_task_specs(TasksCfg(), rep, num_goals=87)
+    assert motion.goal_dim == 87
+    assert velocity.goal_dim == 3

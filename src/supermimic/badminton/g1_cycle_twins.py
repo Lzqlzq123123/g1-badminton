@@ -102,12 +102,67 @@ def compare(short, deep, *, verify=False):
     return dict(pairs=len(result), counts=dict(counts), rows=result)
 
 
+def trials(rows):
+    """The same contrast for tests with one G1 and explicit motor noise."""
+    from .g1_cycle_evidence import INITIAL
+
+    def mapping(zone):
+        r = [x for x in rows if x.get("zone") == zone]
+        index = {(x["seed"], x["key"], x["level"]): x for x in r}
+        if not index or len(r) != len(index):
+            raise ValueError("Require a unique nonempty set of trials per zone")
+        return index
+
+    short, deep = mapping("twin_drop"), mapping("twin_clear")
+    if short.keys() != deep.keys() or len(rows) != len(short) * 2:
+        raise ValueError("Expected one short and one long trial for every start")
+    output = []
+    for seed, name, level in sorted(short):
+        a, b = short[seed, name, level], deep[seed, name, level]
+        if any(a.get(k) != b.get(k) for k in INITIAL if k != "initial_ball"):
+            raise ValueError("Initial robot or domain perturbations differ")
+        x, y = a["initial_ball"], b["initial_ball"]
+        if x[:3] != y[:3] or x[3:] == y[3:]:
+            raise ValueError("Expected a velocity-only contrast")
+        sign = 1. if x[0] > 0. else -1.
+
+        def travel(r, sign=sign):
+            if not r.get("contact"):
+                return None
+            z = sign * (r["root_at_impact"][0] - r["initial_xy"][0])
+            if not np.isfinite(z):
+                raise ValueError("Nonfinite body displacement")
+            return z
+
+        step_a, step_b = travel(a), travel(b)
+        directed = step_a is not None and step_b is not None and step_a >= .5 and step_b <= -.5
+        both = bool(a.get("return_stable") and b.get("return_stable"))
+        if both and (step_a is None or step_b is None):
+            raise ValueError("Expected physical impact before return")
+        jump = directed and both and bool(b.get("bilateral_cycle"))
+        strict = jump and all(r.get("max_joint_excess_rad", np.inf) <= .1 for r in (a, b))
+        output.append(dict(
+            seed=seed, key=name, level=level, short_m=step_a, deep_m=step_b, opposite=directed,
+            both_success=both, responsive=directed and both, with_jump=jump, with_joint_limit=strict,
+            any_fall=bool(a.get("fall") or b.get("fall")),
+        ))
+    fields = ("opposite", "both_success", "responsive", "with_jump", "with_joint_limit", "any_fall")
+    counts = {k: sum(r[k] for r in output) for k in fields}
+    return dict(pairs=len(output), counts=counts, rows=output)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("short", type=Path)
-    p.add_argument("deep", type=Path)
+    p.add_argument("deep", type=Path, nargs="?", help="Omit for a combined single-robot trial file")
     p.add_argument("--out", type=Path)
     args = p.parse_args()
+    if args.deep is None:
+        output = trials(read(args.short))
+        if args.out:
+            args.out.write_text(json.dumps(output, allow_nan=False, indent=2) + "\n")
+        print(output["pairs"], output["counts"])
+        return
     configs = []
     for path, zone in ((args.short, "twin_drop"), (args.deep, "twin_clear")):
         cfg = json.loads((path / "summary.json").read_text())["config"]

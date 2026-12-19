@@ -239,6 +239,7 @@ def examples(sources, prefix=0):
     chunks = []
     window = None
     attempted = 0
+    ranges = []
     for folder in sources:
         cfg = json.loads((folder / "config.json").read_text())
         if window is None:
@@ -249,6 +250,11 @@ def examples(sources, prefix=0):
             if not 0 < prefix <= cfg["trials"] or prefix % cfg["chunk"]:
                 raise ValueError("Only full contiguous collection chunks can be used")
             cfg["trials"] = prefix
+        first = cfg["seed"]
+        stop = first + cfg["trials"]
+        if any(first < b and a < stop for a, b in ranges):
+            raise ValueError("Overlapping launches in data")
+        ranges.append((first, stop))
         attempted += cfg["trials"]
         for j in range(0, cfg["trials"], cfg["chunk"]):
             path = folder / f"samples_{j:06}.npz"
@@ -256,6 +262,15 @@ def examples(sources, prefix=0):
                 if not len(f["seed"]):
                     continue
                 piece = dict(f)
+                seeds = piece["seed"]
+                if seeds.ndim != 1 or seeds.dtype.kind not in "iu":
+                    raise ValueError("Invalid launch identifiers")
+                if "turn" in piece:
+                    turns = piece["turn"]
+                    if turns.shape != seeds.shape or turns.dtype.kind not in "iu" or np.any(turns < 0):
+                        raise ValueError("Invalid stroke identifiers")
+                else:
+                    piece["turn"] = np.full(len(seeds), -1, dtype=np.int64)
                 if np.any(
                     (piece["seed"] < cfg["seed"] + j)
                     | (piece["seed"] >= cfg["seed"] + min(j + cfg["chunk"], cfg["trials"]))
@@ -264,10 +279,11 @@ def examples(sources, prefix=0):
                 chunks.append(piece)
     if not chunks:
         raise ValueError("No wrist examples")
-    data = {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0]}
+    shared = set(chunks[0]).intersection(*chunks[1:])
+    data = {k: np.concatenate([c[k] for c in chunks]) for k in sorted(shared)}
     seed = data["seed"]
-    if seed.ndim != 1 or len(np.unique(seed)) != len(seed):
-        raise ValueError("Overlapping launches in data")
+    if len(set(zip(seed, data["turn"], strict=True))) != len(seed):
+        raise ValueError("Duplicate stroke in same launch")
     for key, dims in {
         "start": (17,),
         "end": (17,),
@@ -406,6 +422,34 @@ def verify(probe, start, actions):
     if not valid.any():
         return None
     return actions[np.argmin(np.where(valid, after, np.inf))]
+
+
+class Followup:
+    """Use the second wrist policy only after this arm has already played.
+
+    This check belongs to the active player. The policy instance may be
+    shared, so storing a turn counter on the model would leak across sides.
+    """
+
+    def __init__(self, first, again):
+        if first.window != again.window:
+            raise ValueError("Mismatched wrist control horizons")
+        self.window = first.window
+        self.first, self.again = first, again
+
+    def observe(self, p, response, j, state):
+        actor = self.again if getattr(p, "has_prior_reply", False) else self.first
+        return actor.observe(p, response, j, state)
+
+
+def configure_followup(players, args):
+    if not getattr(args, "rescue", None):
+        raise ValueError("Follow-up wrist policy requires a first-shot policy")
+    later = Rescue(args.followup_rescue, args.rescue_mode, args.rescue_low)
+    for p in players:
+        actor = p.adapter.rescue
+        base = actor.first if isinstance(actor, Followup) else actor
+        p.adapter.rescue = Followup(base, later)
 
 
 class Rescue:

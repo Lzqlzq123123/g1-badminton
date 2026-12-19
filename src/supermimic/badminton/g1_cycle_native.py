@@ -194,7 +194,7 @@ ZONES = {"front": (0.25, 2.25), "middle": (2.25, 4.50), "deep": (4.50, 6.69)}
 
 
 TWINS = ("twin_drop", "twin_clear")
-SERVES = (*ZONES, "loft", *TWINS)
+SERVES = (*ZONES, "loft", *TWINS, "defensive_lift")
 
 
 def twin_feed(hand, seed, zone):
@@ -271,6 +271,31 @@ def high_clear(hand, seed):
     raise ArithmeticError("Could not serve a legal high clear")
 
 
+def defensive_lift(hand, seed):
+    """A random lift from an opponent defending a smash in the middle court.
+
+    Sample launch position and velocity, never a contact location, destination
+    or receiver state. Reject faults before play. No path is saved or passed
+    to the robot. Ranges cover the central part of the defensive replies in
+    the development duels, with extra lateral and speed variation.
+    """
+    if hand not in ("left", "right"):
+        raise ValueError("Unknown receiving hand")
+    direction = 1 if hand == "left" else -1
+    rng = np.random.default_rng(seed + 628371)
+    for _ in range(64):
+        x = rng.uniform([2.70, -0.84, 0.80, -13.4, -1.55, 11.5],
+                        [3.42, 0.84, 1.54, -10.0, 1.55, 18.8])
+        x[[0, 3]] *= direction
+        air = Air(0.0, x[:3], x[3:])
+        t, fault = air.fault()
+        landing = air.state(t)
+        if (fault == "ground" and air.net() is not None and -6.70 <= direction * landing[0] < 0
+                and abs(landing[1]) <= 2.59):
+            return x
+    raise ArithmeticError("Could not draw a legal defensive lift")
+
+
 def court_feed(hand, seed, zone):
     """An independent test server. It knows neither the skills nor the pose.
 
@@ -282,6 +307,8 @@ def court_feed(hand, seed, zone):
         return twin_feed(hand, seed, zone)
     if zone == "loft":
         return high_clear(hand, seed)
+    if zone == "defensive_lift":
+        return defensive_lift(hand, seed)
     if hand not in ("left", "right") or zone not in ZONES:
         raise ValueError("Choose a hand and a singles court zone")
     sign = 1.0 if hand == "left" else -1.0

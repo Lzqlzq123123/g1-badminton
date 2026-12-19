@@ -75,6 +75,7 @@ class AthleteStudent(Motor):
         self.contact_audit = self.motion_log.meter
         self.in_play = True
         self.latest = None
+        self.has_prior_reply = False
         self.receives = []
         self.intent_history = []
         self.frame = None
@@ -117,6 +118,9 @@ class AthleteStudent(Motor):
         super().control(k)
         if j == self.step:
             return
+        # A measured flight is valid for one motor tick. The terminal
+        # control command may still run after the final camera sample.
+        self.measured = None
         pulse = getattr(self, "support_excitation", None)
         if pulse is not None and j < len(pulse):
             self.d.ctrl[self.mot.a] += pulse[j]
@@ -348,6 +352,7 @@ class Exchange:
         self, players, play, reach, watch=0, settle=0.0, sensor=None, seed=0, *, handoff_delay=0
     ):
         self.handoff_delay = handoff_delay
+        self.release_ticks = 0
         self.reaction = 0.047
         self.sensor = sensor
         self.seed = seed
@@ -409,6 +414,22 @@ class Exchange:
                 entry.update(samples=self.tracker.n, estimated_state=x.tolist())
             entry.update(decision_s=now, decision_drag=self.tracker.drag)
             free = max(k // 20, p.free)
+            allowance = self.release_ticks
+            if count >= 2 and getattr(p, "timing", None) is not None:
+                from .g1_cycle_timing import decide
+
+                allowance = decide(p, k // 20, count, entry, local, self.tracker.drag)
+            if allowance and count >= 2:
+                from .g1_cycle_reengage import opportunity
+
+                tick, free = opportunity(p, k // 20, allowance)
+                if tick > k // 20:
+                    entry.setdefault("await_support", now)
+                    self.trigger = tick
+                    p.measured = None
+                    return
+                if free < p.free:
+                    entry.update(support_confirmed=now, reserved_until=p.free * 0.01)
             if p.steps or p.router is not None or p.relative_starts:
                 options = route.options(
                     p,
@@ -511,6 +532,10 @@ class Exchange:
 
                     entry["nominal_request"] = desired.copy()
                     desired = aim(forecast, desired, self.tracker.drag, p.intent_gain)
+                if free < p.free:
+                    from .g1_cycle_reengage import reserve
+
+                    reserve(p, entry, free, at, idx, step)
                 route.align(p, idx)
                 start = p.prepare(at, idx)
                 begin = start
@@ -544,6 +569,7 @@ class Exchange:
                 if p.variety_cost:
                     p.receives.append(forecast.copy())
                 p.active = True
+                p.has_prior_reply = p.latest is not None
                 p.latest = entry
                 entry.update(
                     shot=p.names[idx],
@@ -556,7 +582,9 @@ class Exchange:
                     aim=goal,
                 )
         if self.current is not None:
-            holding = "deferred_ticks" in self.log[-1] and k // 20 < self.trigger
+            holding = (
+                "deferred_ticks" in self.log[-1] or "await_support" in self.log[-1]
+            ) and k // 20 < self.trigger
             self.players[self.current].measured = None if holding else local
 
 
@@ -584,6 +612,14 @@ def make(args, player_class=None):
         from .g1_cycle_readiness import configure as configure_readiness
 
         configure_readiness(players, args)
+    if getattr(args, "decision_policy", None) or getattr(args, "decision_scale", 0.0):
+        from .g1_cycle_rerank import configure as configure_decisions
+
+        configure_decisions(players, args)
+    if getattr(args, "timing_policy", None):
+        from .g1_cycle_timing import configure as configure_timing
+
+        configure_timing(players, args)
     if getattr(args, "cover_gain", 0.0) or getattr(args, "cover_policy", None):
         cover.configure(players, args)
     if getattr(args, "replant", False):
@@ -631,6 +667,9 @@ def make(args, player_class=None):
             actor.partner = partner
     elif getattr(args, "partner_policy", None):
         raise ValueError("Distilled aiming requires --play student or duel")
+    extra = getattr(args, "extra_motions", 0)
+    if extra and (not 1 <= extra <= 16 or args.play != "duel" or not getattr(args, "rally_policy", None)):
+        raise ValueError("A ranked duel supports up to sixteen additional motion options")
     if getattr(args, "rally_policy", None):
         if (
             args.play not in ("student", "duel")
@@ -652,6 +691,7 @@ def make(args, player_class=None):
         )
         for actor in players:
             actor.rally = strategy
+            actor.extra_motions = extra
     elif (
         getattr(args, "rally_lift", 0.0)
         or getattr(args, "rally_variety", 0.0)
@@ -709,6 +749,10 @@ def make(args, player_class=None):
         p.adapter.load_options(args)
         p.central_targets = getattr(args, "central_targets", False)
         p.centres = np.array([name + "_parent" not in p.adapter.law for name in p.names])
+    if getattr(args, "followup_rescue", None):
+        from .g1_cycle_rescue import configure_followup
+
+        configure_followup(players, args)
     return players, docs
 
 
@@ -772,6 +816,9 @@ def point(players, opening, homes, seed, args, save=False):
         seed,
         handoff_delay=getattr(args, "handoff_delay", 0),
     )
+    coach.release_ticks = getattr(args, "release_ticks", 0)
+    if not isinstance(coach.release_ticks, int) or not 0 <= coach.release_ticks <= 60:
+        raise ValueError("Recovery allowance must be 0 to 60 ticks")
     coach.reaction = getattr(args, "reaction", 0.047)
     if not 0.0 <= coach.reaction <= 0.24:
         raise ValueError("Invalid receiver observation budget")
@@ -934,6 +981,10 @@ if __name__ == "__main__":
         "--handoff-delay", type=int, default=0,
         help="Wait up to this many 10 ms ticks for an existing action before committing the next one",
     )
+    p.add_argument(
+        "--release-ticks", type=int, default=0,
+        help="Allow up to 60 ticks of earlier approach after confirmed recovery from overhead strokes",
+    )
     p.add_argument("--live", action="store_true")
     p.add_argument("--field", type=Path)
     p.add_argument("--field-scale", type=float, default=1.0)
@@ -955,6 +1006,12 @@ if __name__ == "__main__":
         default=0.0,
         help="Strength of return outcome scores in the action prior",
     )
+    p.add_argument("--followup-rescue", type=Path, help="Wrist student after this player's first stroke")
+    p.add_argument("--timing-policy", type=Path, help="Learn when to shorten the post-landing hold")
+    p.add_argument("--timing-min", type=float, default=0.1)
+    p.add_argument("--decision-policy", type=Path, help="Rank movements and shots with paired outcomes")
+    p.add_argument("--decision-scale", type=float, default=0.0)
+    p.add_argument("--decision-recovery", action="store_true", help="Rerank only after a previous movement")
     p.add_argument("--readiness-policy", type=Path, help="Recovery and movement risk estimator")
     p.add_argument("--readiness-gain", type=float, default=0.0, help="Use sole loads to rank follow-up strokes")
     p.add_argument("--cover-policy", type=Path, help="Learned choice of an off-ball step after landing")
@@ -1010,6 +1067,8 @@ if __name__ == "__main__":
     p.add_argument("--duel-other", type=Path)
     p.add_argument("--duel-split", action="store_true", help="Separate near and far side duel networks")
     p.add_argument("--duel-routes", type=int, default=3)
+    p.add_argument("--extra-motions", type=int, default=0,
+                   help="Add the best-ranked shot for each omitted movement, up to this budget")
     p.add_argument("--duel-scale", type=float, default=1.0)
     p.add_argument(
         "--duel-temperature",

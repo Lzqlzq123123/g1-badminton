@@ -75,7 +75,7 @@ def analyze(data):
     if sensor is None or not cfg.relative_starts:
         raise ValueError("Need position sensing and relative starts")
     _, docs = Cycle.load(Path(cfg.model))
-    steps = load_steps([Path(x) for x in cfg.footwork or []])
+    steps = load_steps([Path(x) for x in cfg.footwork or []], calibration=getattr(cfg, "step_calibration", 0.0))
     clouds = {side: cloud([d for d in docs.values() if d["hand"] == side], steps[side]) for side in steps}
     report = {}
     for row in data["rows"]:

@@ -78,6 +78,43 @@ def catalogue(path, footwork, names):
     return result
 
 
+def infer(player, index, table):
+    """Compute descriptors for new motor experts in separate kinematic data.
+
+    Keep the unknown entry in the embedding and the zero row in the archived
+    table. Only geometric features may differentiate unseen actions.
+    """
+    import mujoco
+
+    if table is None:
+        raise ValueError("A stride-trained preference policy is required")
+    body = table["body"]
+    count = len(body) - 1
+    if (body.shape != (count + 1, 14) or index.shape != (len(player.docs),)
+        or np.any(index < 0) or np.any(index > count)):
+        raise ValueError("Invalid stride index")
+    new_index = index.copy()
+    missing = np.flatnonzero(index == count)
+    if not len(missing):
+        return new_index, table
+    scratch = mujoco.MjData(player.m)
+    descriptors = []
+    for i in missing:
+        plan = player.book[int(i)]
+        soles = []
+        for pose in plan["q"]:
+            scratch.qpos[:] = pose
+            mujoco.mj_fwdPosition(player.m, scratch)
+            soles.append(player.mot.sole_clearance(scratch))
+        values = descriptor(plan["q"], plan["v"], np.asarray(soles), player.docs[i]["lead"])
+        if not np.isfinite(values).all():
+            raise ValueError("Nonfinite student stride")
+        new_index[i] = len(body) + len(descriptors)
+        descriptors.append(values)
+    extra = torch.as_tensor(np.stack(descriptors), dtype=body.dtype, device=body.device)
+    return new_index, dict(table, body=torch.cat((body, extra), 0))
+
+
 def inputs(x, ids, table):
     """Combine signed step and stroke displacement, with exact step matching."""
     body = table["body"][ids]

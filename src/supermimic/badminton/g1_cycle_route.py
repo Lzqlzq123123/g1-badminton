@@ -27,7 +27,27 @@ class Step:
         return len(self.commands["ctrl"])
 
 
-def load_steps(paths):
+def step_span(offset, motion, calibration):
+    """Share one estimate of support displacement between selection and control.
+
+    The last predicted pelvis point can differ from the requested endpoint,
+    especially after a fast shuffle. Only the *next reference* is translated.
+    Neither the stepping commands nor the physical state are changed.
+    """
+    if not 0 <= calibration <= 1:
+        raise ValueError("Step calibration must be in [0,1]")
+    if not calibration:
+        return offset
+    q = motion["q"]
+    if q.ndim != 2 or q.shape[1] != 36 or len(q) != len(motion["ctrl"]) + 1:
+        raise ValueError("Need a terminal pose on the full G1 control clock")
+    actual = q[-1, :2] - q[0, :2]
+    if not np.isfinite(actual).all() or actual @ offset <= 0.0 or np.linalg.norm(actual) >= 1.3:
+        raise ValueError("Invalid predicted step displacement")
+    return (1.0 - calibration) * offset + calibration * actual
+
+
+def load_steps(paths, *, calibration=0.0):
     steps = {"left": [], "right": []}
     names = set()
     for path in paths:
@@ -44,7 +64,8 @@ def load_steps(paths):
                 or np.linalg.norm(motion["q"][0, :2] - origin) > 0.01
             ):
                 raise ValueError("Invalid approach policy " + name)
-            steps[doc["hand"]].append(Step(name, offset, motion, origin))
+            span = step_span(offset, motion, calibration)
+            steps[doc["hand"]].append(Step(name, span, motion, origin))
             names.add(name)
     return steps
 
@@ -194,7 +215,10 @@ def options(p, now, state, valid, free, reach, drag, frame=None, *, scored=False
 
 def configure(players, args):
     paths = getattr(args, "footwork", None)
-    steps = load_steps(paths) if paths else None
+    calibration = getattr(args, "step_calibration", 0.0)
+    if calibration and not paths:
+        raise ValueError("Step calibration requires a footwork policy")
+    steps = load_steps(paths, calibration=calibration) if paths else None
     for p in players:
         gain = getattr(args, "joint_brake", 0.0)
         p.joint_brake = None
@@ -204,6 +228,8 @@ def configure(players, args):
             p.joint_brake = JointBrake.motor(p, gain, getattr(args, "brake_lead", 0.009))
         if getattr(args, "preference_min_height", 0.0) and not getattr(args, "preference", None):
             raise ValueError("A minimum preference height requires --preference")
+        if getattr(args, "infer_stride", False) and not getattr(args, "preference", None):
+            raise ValueError("--infer-stride requires a preference policy")
         p.contact_window = getattr(args, "contact_window", 0)
         if not 0 <= p.contact_window <= 8:
             raise ValueError("Contact window must be between zero and eight ticks")
@@ -239,6 +265,8 @@ def configure(players, args):
                     getattr(args, "preference_share", 0.65),
                     getattr(args, "limit_risk", 0.20),
                 )
+                if getattr(args, "infer_stride", False):
+                    p.router.preference.infer_strides(p)
             if getattr(args, "route_policy", None):
                 p.router.load_route(args.route_policy, args.route_gain)
         elif getattr(args, "preference", None):
@@ -275,6 +303,10 @@ def add_options(parser):
         help="Minimum planned contact height for one wrist stage, indexed by remaining ticks",
     )
     add_start_options(parser)
+    parser.add_argument(
+        "--step-calibration", type=float, default=0.0,
+        help="Use the learned step end point for routing and handoff (0=requested, 1=predicted)"
+    )
     parser.add_argument(
         "--joint-brake", type=float, default=0.0, help="Predictive PD braking fraction near joint stops"
     )
@@ -334,6 +366,10 @@ def add_options(parser):
     parser.add_argument("--picker", type=Path)
     parser.add_argument(
         "--preference", type=Path, help="Network comparing candidate actions on matching launches"
+    )
+    parser.add_argument(
+        "--infer-stride", action="store_true",
+        help="Use the generated approach of previously unseen experts to rank their movements",
     )
     parser.add_argument("--preference-share", type=float, default=0.65)
     parser.add_argument(

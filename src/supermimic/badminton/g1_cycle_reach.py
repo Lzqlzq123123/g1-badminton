@@ -377,7 +377,17 @@ class Response:
             self.swing.reset(p, i, end, shift, forecast, desired, key=self.swing_key)
         contact = np.array(forecast, copy=True)
         contact[:2] -= delta
-        if name + "_steer" in self.steering:
+        if name + "_adjust" in self.steering:
+            from .g1_cycle_adapt import apply
+
+            if delay < p.step:
+                raise ValueError("The stride change must start in the future")
+            # The residual acts only on future actuator commands. The field
+            # may already have accounted for part of the predicted error.
+            offset = contact[:3] - p.points[i] - np.r_[self.body_shift, 0.0]
+            section = slice(delay, delay + len(p.book[i]["ctrl"]))
+            apply(self.steering, name, p.u[section], offset, self.steer_scale)
+        elif name + "_steer" in self.steering:
             from .g1_cycle_steer import choose
 
             coeff = self.steering[name + "_steer"]

@@ -78,7 +78,7 @@ def diagnose(data):
         raise ValueError("Requires position sensing and portable starts")
     student, docs = Cycle.load(Path(config.model))
     del student
-    steps = load_steps([Path(p) for p in config.footwork or []])
+    steps = load_steps([Path(p) for p in config.footwork or []], calibration=getattr(config, "step_calibration", 0.0))
     tables = {
         side: ReachSet(
             [d for d in docs.values() if d["hand"] == side],

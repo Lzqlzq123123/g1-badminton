@@ -116,35 +116,7 @@ def fit(hand, shift, folder, loops=14, threads=2, take=26, flight=19, brake=26, 
     gain = riccati(np.repeat(F, 64, axis=0), np.zeros((64, 70)), np.tile(H, (65, 1, 1)), np.zeros((65, 99)))[
         0
     ][0]
-    # Measure how well subsequent swings can start at the new stance.
-    # Include an undisturbed trial, then independent horizontal and joint noise.
-    tail = 43
-    xref = np.vstack([X[:-1], np.tile(np.r_[end, np.zeros(35)], (tail + 1, 1))])
-    uref = np.vstack([U, np.tile(u, (tail, 1))])
-    fb = np.concatenate([K, np.tile(gain, (tail, 1, 1))])
-    rng = np.random.default_rng(5517)
-    errors = []
-    for j in range(10):
-        init = X[0].copy()
-        if j:
-            init[:2] += 0.014 * rng.uniform(-1.0, 1.0, 2)
-            init[36:38] += 0.06 * rng.uniform(-1.0, 1.0, 2)
-            init[7:36] += 0.002 * rng.uniform(-1.0, 1.0, 29)
-        x = sim.shoot(
-            init, np.zeros(35), xref, uref, np.full(len(uref), 20), fb, np.zeros_like(uref), [0.0], cap=0.6
-        )[0][0]
-        errors.append(
-            [
-                np.linalg.norm(x[n, :3] - end[:3]),
-                np.linalg.norm(x[n, 36:39]),
-                np.max(np.linalg.norm(x[:, :3] - xref[:, :3], axis=1)),
-                np.linalg.norm(x[-1, :3] - end[:3]),
-                np.linalg.norm(x[-1, 36:39]),
-                np.linalg.norm(x[n, 7:36] - end[7:]),
-            ]
-        )
-    metrics = np.quantile(errors, [0.5, 0.9], axis=0)
-    accept = bool((metrics[1] < [0.074, 0.34, 0.10, 0.058, 0.19, 0.65]).all())
+    metrics, accept = measure_stop(sim, X, U, K, end, u, gain)
     doc = dict(
         home=q[:2].tolist(),
         finish_home=end[:2].tolist(),
@@ -175,6 +147,41 @@ def fit(hand, shift, folder, loops=14, threads=2, take=26, flight=19, brake=26, 
     )
     (folder / "metrics.json").write_text(json.dumps(doc, indent=2, allow_nan=False))
     return folder.name, accept, round(doc["time"], 2), metrics[1]
+
+
+def measure_stop(sim, X, U, K, end, u, gain):
+    """Measure ten complete arrivals, including 430 ms of quiet support."""
+    n = len(U)
+    # Measure how well subsequent swings can start at the new stance.
+    # Include an undisturbed trial, then independent horizontal and joint noise.
+    tail = 43
+    xref = np.vstack([X[:-1], np.tile(np.r_[end, np.zeros(35)], (tail + 1, 1))])
+    uref = np.vstack([U, np.tile(u, (tail, 1))])
+    fb = np.concatenate([K, np.tile(gain, (tail, 1, 1))])
+    rng = np.random.default_rng(5517)
+    errors = []
+    for j in range(10):
+        init = X[0].copy()
+        if j:
+            init[:2] += 0.014 * rng.uniform(-1.0, 1.0, 2)
+            init[36:38] += 0.06 * rng.uniform(-1.0, 1.0, 2)
+            init[7:36] += 0.002 * rng.uniform(-1.0, 1.0, 29)
+        x = sim.shoot(
+            init, np.zeros(35), xref, uref, np.full(len(uref), 20), fb, np.zeros_like(uref), [0.0], cap=0.6
+        )[0][0]
+        errors.append(
+            [
+                np.linalg.norm(x[n, :3] - end[:3]),
+                np.linalg.norm(x[n, 36:39]),
+                np.max(np.linalg.norm(x[:, :3] - xref[:, :3], axis=1)),
+                np.linalg.norm(x[-1, :3] - end[:3]),
+                np.linalg.norm(x[-1, 36:39]),
+                np.linalg.norm(x[n, 7:36] - end[7:]),
+            ]
+        )
+    metrics = np.quantile(errors, [0.5, 0.9], axis=0)
+    accept = bool((metrics[1] < [0.074, 0.34, 0.10, 0.058, 0.19, 0.65]).all())
+    return metrics, accept
 
 
 def solve(item):
