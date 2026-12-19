@@ -154,10 +154,12 @@ def court_credit(row):
     return gain, cost
 
 
-def rewards(row, win, reply, agility, *, movement_return=False, court_return=False, recovery_bonus=0.):
+def rewards(row, win, reply, agility, *, movement_return=False, court_return=False, recovery_bonus=0., forward_bonus=0.):
     """Back up a bounded rally return. Repeated stationary feeds do not compound forever."""
     if court_return and not movement_return:
         raise ValueError("Court credit requires movement return")
+    if not 0. <= forward_bonus <= 5.:
+        raise ValueError("Invalid forward jump credit")
     if not 0. <= recovery_bonus <= 4.:
         raise ValueError("Expected a finite recovery bonus in [0, 4]")
     gains, costs = court_credit(row) if court_return else ({}, [0.0, 0.0])
@@ -224,6 +226,10 @@ def rewards(row, win, reply, agility, *, movement_return=False, court_return=Fal
         if court_return:
             local += agility * (gains.get(i, 0.0) + 0.65 * gains.get(i + 1, 0.0))
             bonus -= costs[side]
+        if forward_bonus:
+            from .g1_cycle_attack import movement_credit
+
+            local += forward_bonus * movement_credit(row, i)
         if not own_ok:
             bonus -= 1.9
         future[side] = local + 0.76 * future[side]

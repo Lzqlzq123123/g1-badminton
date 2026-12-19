@@ -55,7 +55,61 @@ def verify(rows, traces):
     )
 
 
-def collect(bundle, out, cases, tests):
+def verify_pitch(rows, traces):
+    """Validate a paired arm intervention without looking up the test seed."""
+    before, after = rows
+    for key in (
+        "key", "seed", "level", "initial_ball", "zone", "physical_drag",
+        "initial_velocity", "initial_joint_noise", "motor_amplitude", "response_lag",
+        "start_xy", "start_yaw", "chosen", "step", "scheduled", "decision_s",
+        "takeoff_s", "takeoff_xy",
+    ):
+        if key not in before or key not in after or before[key] != after[key]:
+            raise ValueError(f"Changed setup or plan {key}")
+    if not all(row["contact"] and row["landing"] is not None for row in rows):
+        raise ValueError("Require two observed landings")
+    a, b = traces
+    t = a["t"]
+    if not np.array_equal(t, b["t"]) or not np.allclose(np.diff(t), .005, rtol=0, atol=1e-12):
+        raise ValueError("Mismatched diagnostic clock")
+    changed = a["ctrl"] != b["ctrl"]
+    diff = np.flatnonzero(changed.any(1))
+    if not len(diff):
+        raise ValueError("No change to the motor commands")
+    idx = int(diff[0])
+    start = t[idx]
+    first = 15 if before["chosen"].endswith("_left") else 22
+    columns = np.flatnonzero(changed[idx])
+    if (
+        start < before["scheduled"] - 0.04001
+        or start >= min(r["strike_s"] for r in rows)
+        or columns.min() < first
+        or columns.max() >= first + 7
+    ):
+        raise ValueError("First change must be on the swinging arm just before contact")
+    digest = hashlib.sha256()
+    for key in ("q", "v", "ctrl", "sole"):
+        end = idx if key == "ctrl" else idx + 1
+        if not np.array_equal(a[key][:end], b[key][:end]):
+            raise ValueError(f"Changed state before intervention {key}")
+        digest.update(a[key][:end].tobytes())
+    impact = min(r["strike_s"] for r in rows)
+    if not np.array_equal(a["ball"][t < impact], b["ball"][t < impact]):
+        raise ValueError("Incoming ball was modified")
+    for info, trace in zip(rows, traces, strict=True):
+        if not np.array_equal(t >= info["strike_s"], trace["arc"]):
+            raise ValueError("Contact and ball clocks disagree")
+        if not np.allclose(trace["ball"][-1, :3], info["landing"], atol=1e-8, rtol=0):
+            raise ValueError("Missing observed landing")
+    if before["outgoing"] == after["outgoing"]:
+        raise ValueError("No effect on the shuttle")
+    return dict(
+        first_command_change=float(start), prefix_sha256=digest.hexdigest(),
+        first_columns=columns.tolist(), intervention="pitch",
+    )
+
+
+def collect(bundle, out, cases, tests, *, pitch=False):
     manifest = check(bundle)
     data = []
     for name in cases:
@@ -63,11 +117,14 @@ def collect(bundle, out, cases, tests):
         if case["kind"] != "trials":
             raise ValueError("Choose a single-receiver trial preset")
         data.append(resolve_assets(bundle, manifest, case["config"]))
-    ignored = {"landing_policy", "workers", "out"}
+    policy = "pitch_policy" if pitch else "landing_policy"
+    ignored = {policy, "workers", "out"}
+    if pitch:
+        ignored.update({"pitch_min", "pitch_strength"})
     if any(data[0].get(k) != data[1].get(k) for k in set(data[0]) | set(data[1]) if k not in ignored):
-        raise ValueError("Presets differ beyond the landing controller")
-    if data[0].get("landing_policy") or not data[1].get("landing_policy"):
-        raise ValueError("Specify baseline then post-swing policy")
+        raise ValueError("Presets differ beyond the selected controller")
+    if data[0].get(policy) or not data[1].get(policy):
+        raise ValueError("Specify baseline then selected policy")
     paired = [[] for _ in tests]
     for cfg in data:
         for key in FILES | REPEATED:
@@ -85,7 +142,7 @@ def collect(bundle, out, cases, tests):
     results = []
     for pair in paired:
         rows, traces = zip(*pair, strict=True)
-        summary = verify(rows, traces)
+        summary = (verify_pitch if pitch else verify)(rows, traces)
         item = dict(cases=cases, rows=rows, **summary)
         results.append(item)
         print(rows[0]["seed"], rows[0]["level"], rows[0]["fall"], rows[1]["fall"], summary, flush=True)
@@ -101,5 +158,6 @@ if __name__ == "__main__":
     p.add_argument("--cases", nargs=2, default=["landing11test", "landing12test"])
     p.add_argument("--seed", nargs="+", type=int, required=True)
     p.add_argument("--level", type=float, default=1.48)
+    p.add_argument("--pitch", action="store_true")
     args = p.parse_args()
-    collect(args.bundle, args.out, args.cases, [(s, args.level) for s in args.seed])
+    collect(args.bundle, args.out, args.cases, [(s, args.level) for s in args.seed], pitch=args.pitch)

@@ -472,6 +472,7 @@ def trial(
     if extent or angle or base_depth is not None or base_y is not None:
         frame = Stance.sample(home, seed, extent, angle, depth=base_depth, lateral=base_y)
         requested = dict(requested, point=frame.global_position(requested["point"]))
+    p.court_frame = frame
     if opening is not None:
         state = np.array(opening, dtype=float, copy=True)
         if state.shape != (6,) or not np.isfinite(state).all() or zone is not None:

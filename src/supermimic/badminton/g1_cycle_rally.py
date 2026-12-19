@@ -148,7 +148,7 @@ class Rally(Continuation):
         self.prior = prior
 
     @torch.inference_mode()
-    def ranked(self, p, side, options, now, elapsed):
+    def ranked(self, p, side, options, now, elapsed, *, attack_drag=None):
         candidates = []
         inputs = []
         seen = set()
@@ -159,7 +159,7 @@ class Rally(Continuation):
             seen.add(index)
             duration = at * 0.01 - now
             meta = self.meta[p.names[index]]
-            for velocity, target in p.partner.propose(
+            intents = p.partner.propose(
                 side,
                 p.docs[index],
                 p.court_pose,
@@ -167,7 +167,13 @@ class Rally(Continuation):
                 duration,
                 gap,
                 getattr(p, "incoming_context", None),
-            ):
+            )
+            if attack_drag is not None:
+                from itertools import chain
+                from .g1_cycle_attack import propose
+
+                intents = chain(intents, propose(forecast, p.docs[index]["outgoing"], attack_drag))
+            for velocity, target in intents:
                 inputs.append(
                     features(
                         meta,

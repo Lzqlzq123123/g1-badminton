@@ -253,6 +253,27 @@ class Response:
             self.rescue = Rescue(
                 args.rescue, getattr(args, "rescue_mode", "check"), getattr(args, "rescue_low", 0.939)
             )
+        if getattr(args, "pitch_guard", 0.) or getattr(args, "pitch_policy", None):
+            if (not hasattr(self, "pitch") or bool(self.law.get("combined", False))
+                    or (getattr(args, "pitch_guard", 0.) and getattr(args, "pitch_policy", None))):
+                raise ValueError("Use one swing-depth controller with an additive reactive policy")
+            if getattr(args, "pitch_policy", None):
+                from .g1_cycle_pitch import Policy as DepthPolicy
+
+                self.pitch = DepthPolicy(args.pitch_policy, getattr(args, "pitch_min", .4),
+                                         getattr(args, "pitch_strength", 1.))
+            else:
+                from .g1_cycle_pitch import Teacher as DepthTeacher
+
+                self.pitch = DepthTeacher(getattr(args, "pitch_window", 4), args.pitch_guard)
+        if getattr(args, "windup_policy", None):
+            from .g1_cycle_windup import Policy
+
+            if (not hasattr(self, "windup") or bool(self.law.get("combined", False))
+                    or getattr(args, "arm_guard", 0.)):
+                raise ValueError("Use a single pre-contact guard on an additive reactive controller")
+            self.windup = Policy(args.windup_policy, getattr(args, "windup_min", .25),
+                                 getattr(args, "windup_strength", 1.))
         if getattr(args, "arm_guard", 0.0):
             if (
                 not hasattr(self, "arm_guard")

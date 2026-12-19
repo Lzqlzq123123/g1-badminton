@@ -356,7 +356,8 @@ class Duel:
         if getattr(p, "rally", None) is not None:
             if now is None or elapsed is None:
                 raise ValueError("Ranked intentions require observation timing")
-            ranked = p.rally.ranked(p, int(p.hand == "right"), choices, now, elapsed)
+            extras = {"attack_drag": drag} if getattr(p.rally, "attack_offers", False) else {}
+            ranked = p.rally.ranked(p, int(p.hand == "right"), choices, now, elapsed, **extras)
             plans = motion_offers(ranked, self.routes, getattr(p, "extra_motions", 0)) or None
         if plans:
             selected = [entry[0] for entry in plans]
@@ -429,4 +430,7 @@ class Duel:
             audit.update(plans[rank][3])
         elif getattr(p, "rally", None) is not None:
             audit["student_fallback"] = True
+        if getattr(getattr(p, "rally", None), "attack_offers", False):
+            audit.update(attack_candidates=sum(plan[2].get("style") == "attack" for plan in plans or ()),
+                         attack_chosen=bool(plans and plans[rank][2].get("style") == "attack"))
         return selected[rank], request[k], target, audit

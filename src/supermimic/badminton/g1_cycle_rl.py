@@ -771,6 +771,8 @@ class Reactive(Response):
         self.landing_bank = {}
         self.release = None
         self.arm_guard = 0.0
+        self.windup = None
+        self.pitch = None
         self.rescue = None
         self.policy = Actor(cfg.width, cfg.hidden, cfg.std)
         self.policy.load_state_dict(saved["actor"])
@@ -835,10 +837,18 @@ class Reactive(Response):
         p.u[j] += command
         if self.rescue is not None and j == self.end - self.rescue.window and state is not None:
             self.rescue.observe(p, self, j, state)
+        if self.windup is not None and j == self.end - 6 and state is not None:
+            correction = self.windup.apply(p, self, j, state)
+            if correction is not None and getattr(p, "latest", None) is not None:
+                p.latest["windup"] = dict(at=.01*j, **correction)
         if self.arm_guard:
             from .g1_cycle_envelope import protect
 
             protect(p, self, j, state, self.arm_guard)
+        if self.pitch is not None and state is not None and j == self.end - self.pitch.window:
+            correction = self.pitch.apply(p, self, j, state)
+            if correction is not None and getattr(p, "latest", None) is not None:
+                p.latest["pitch"] = dict(at=.01*j, **correction)
         follow = getattr(self, "follow", None)
         if (
             follow is not None

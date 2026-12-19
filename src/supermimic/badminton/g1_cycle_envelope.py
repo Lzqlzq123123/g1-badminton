@@ -51,7 +51,7 @@ def task_change(y, start):
     )
 
 
-def solve(probe, threshold, rounds=3):
+def solve(probe, threshold, rounds=3, *, diagnostics=None):
     """Bounded regularized Gauss-Newton adjustment to seven arm servos."""
     if not 0.02 <= threshold <= 0.25 or not 1 <= rounds <= 7:
         raise ValueError("Invalid arm threshold or iteration budget")
@@ -62,6 +62,8 @@ def solve(probe, threshold, rounds=3):
     y0 = original[0]
     risk = margins(states, limits)[0]
     peak = float(risk.max())
+    if diagnostics is not None:
+        diagnostics.update(peak=peak, nominal=y0.copy(), arms=states[0].copy())
     if peak <= threshold or y0[13] < 0.5:
         return None
     goal = max(0.018, 0.58 * threshold)

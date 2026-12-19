@@ -77,15 +77,26 @@ class Examples:
         return record
 
 
+def schema(windup):
+    if windup == "preview":
+        from .g1_cycle_windup import PREVIEW_VERSION, PREVIEW_WIDTH, ACTIONS
+        return PREVIEW_VERSION, PREVIEW_WIDTH, ACTIONS, "windup"
+    if windup:
+        from .g1_cycle_windup import VERSION as name, WIDTH as width, ACTIONS
+        return name, width, ACTIONS, "windup"
+    return VERSION, WIDTH, 28, "release"
+
+
 def collect_game(job):
     from . import g1_cycle_match as match
 
-    key, seed, zone = job
+    key, seed, zone, stage = job
     match._args.zone = zone
-    for p in match._players:
-        p.adapter.release.rows.clear()
+    sensors = [getattr(p.adapter, stage) for p in match._players]
+    for sensor in sensors:
+        sensor.rows.clear()
     game = match.run((key, seed, False))
-    rows = [r for p in match._players for r in p.adapter.release.rows]
+    rows = [r for sensor in sensors for r in sensor.rows]
     return game["nets"], rows
 
 
@@ -94,8 +105,13 @@ def collect(args):
     from .g1_cycle_bundle import FILES, REPEATED
 
     cfg = json.loads((args.preset / "summary.json").read_text())["config"]
+    version, width, axes, stage = schema(args.windup)
+    if args.windup:
+        blocked = cfg.get("arm_guard") or cfg.get("windup_policy")
+    else:
+        blocked = cfg.get("release_guard") or cfg.get("clearance_policy") or cfg.get("swept_release")
     if (cfg["play"] != "duel" or not cfg["position_sensor"] or cfg.get("opening")
-            or cfg.get("release_guard") or cfg.get("clearance_policy") or cfg.get("swept_release")
+            or blocked
             or min(args.workers, args.chunk, args.trials) < 1 or not 0. < args.threshold <= .35
             or args.seed < 0 or not args.zones or args.duration <= 0.):
         raise ValueError("Expected delayed-sensor duels, no pre-installed guard and a finite budget")
@@ -108,10 +124,16 @@ def collect(args):
     match._goals = json.loads(cfg["test_goals"].read_text()) if cfg.get("test_goals") else None
     match._players, match._docs = match.make(match._args)
     for p in match._players:
-        p.adapter.release = Examples(p.hand, args.threshold)
+        if args.windup:
+            from .g1_cycle_windup import Examples as WindupExamples
+            if not hasattr(p.adapter, "windup") or p.adapter.law.get("combined", False):
+                raise ValueError("Pre-impact collection needs an additive reactive controller")
+            p.adapter.windup = WindupExamples(args.threshold, preview=args.windup == "preview")
+        else:
+            p.adapter.release = Examples(p.hand, args.threshold)
     args.out.mkdir(exist_ok=args.resume, parents=True)
     manifest = args.out / "config.json"
-    settings = dict(preset=cfg, schema=VERSION, width=WIDTH, seed=args.seed, trials=args.trials,
+    settings = dict(preset=cfg, schema=version, width=width, seed=args.seed, trials=args.trials,
                     chunk=args.chunk, zones=args.zones, threshold=args.threshold)
     raw = json.dumps(settings, default=str, indent=2)
     if args.resume:
@@ -127,7 +149,7 @@ def collect(args):
             end = min(begin + args.chunk, args.trials)
             dst = args.out / f"arms_{begin:06}.npz"
             if not dst.exists():
-                jobs = [(keys[i % len(keys)], args.seed + i, args.zones[(i // len(keys)) % len(args.zones)])
+                jobs = [(keys[i % len(keys)], args.seed + i, args.zones[(i // len(keys)) % len(args.zones)], stage)
                         for i in range(begin, end)]
                 games = list(pool.map(collect_game, jobs))
                 observations = [(job[1], x, y) for job, (_, samples) in zip(jobs, games, strict=True)
@@ -137,8 +159,8 @@ def collect(args):
                     np.savez_compressed(
                         h, nets=np.array([g[0] for g in games]),
                         seed=np.array([r[0] for r in observations], np.int64),
-                        x=np.asarray([r[1] for r in observations], np.float32).reshape(-1, WIDTH),
-                        y=np.asarray([r[2] for r in observations], np.float32).reshape(-1, 32),
+                        x=np.asarray([r[1] for r in observations], np.float32).reshape(-1, width),
+                        y=np.asarray([r[2] for r in observations], np.float32).reshape(-1, axes+4),
                     )
                 temp.replace(dst)
             with np.load(dst, allow_pickle=False) as z:
@@ -154,11 +176,12 @@ def partitions(seed):
     return bucket >= 5, (bucket >= 3) & (bucket < 5), bucket < 3
 
 
-def load(folder, prefix=None):
+def load(folder, prefix=None, *, windup=False):
+    version, width, axes, _ = schema(windup)
     header = json.loads((folder / "config.json").read_text())
     trials, chunk = header["trials"], header["chunk"]
     size = trials if prefix is None else prefix
-    if (header["schema"] != VERSION or header["width"] != WIDTH or not 0 < size <= trials
+    if (header["schema"] != version or header["width"] != width or not 0 < size <= trials
             or chunk < 1 or (size != trials and size % chunk)):
         raise ValueError("Expected a complete, compatible range of game blocks")
     samples = []
@@ -171,7 +194,7 @@ def load(folder, prefix=None):
             seed, x, y = z["seed"], z["x"], z["y"]
             if (seed.ndim != 1 or seed.dtype.kind not in "iu" or len(z["nets"]) != limit-begin
                     or np.any(seed < header["seed"]+begin) or np.any(seed >= header["seed"]+limit)
-                    or x.shape != (len(seed), WIDTH) or y.shape != (len(seed), 32)
+                    or x.shape != (len(seed), width) or y.shape != (len(seed), axes+4)
                     or not np.isfinite(x).all() or not np.isfinite(y).all()
                     or not np.isin(y[:, 0], [0., 1.]).all() or np.any(np.abs(y[:, 4:]) > 1.051)):
                 raise ValueError("Invalid game block")
@@ -179,12 +202,12 @@ def load(folder, prefix=None):
     return (*[np.concatenate(rows) for rows in zip(*samples, strict=True)], size)
 
 
-def network(hidden):
+def network(hidden, width=WIDTH, actions=28):
     nn = torch.nn
     return nn.Sequential(
-        nn.Linear(WIDTH, hidden), nn.LayerNorm(hidden), nn.SiLU(),
+        nn.Linear(width, hidden), nn.LayerNorm(hidden), nn.SiLU(),
         nn.Linear(hidden, hidden), nn.LayerNorm(hidden), nn.SiLU(),
-        nn.Linear(hidden, 64), nn.SiLU(), nn.Linear(64, 31),
+        nn.Linear(hidden, 64), nn.SiLU(), nn.Linear(64, 3+actions),
     )
 
 
@@ -233,7 +256,8 @@ def train(args):
     torch.set_num_threads(1)
     if min(args.seed, args.epochs, args.members, args.batch, args.hidden) < 1 or not 0. < args.lr < 1.:
         raise ValueError("Invalid learning configuration")
-    seeds, obs, label, games = load(args.samples, args.prefix)
+    version, width, axes, stage = schema(args.windup)
+    seeds, obs, label, games = load(args.samples, args.prefix, windup=args.windup)
     train, valid, test = partitions(seeds)
     groups = [dict(events=int(idx.sum()), positive=int(label[idx, 0].sum()),
                    nonempty_games=len(np.unique(seeds[idx]))) for idx in (train, valid, test)]
@@ -248,7 +272,7 @@ def train(args):
     models, history = [], []
     for member in range(args.members):
         torch.manual_seed(args.seed + 3091 * member)
-        net = network(args.hidden)
+        net = network(args.hidden, width, axes)
         optimizer = torch.optim.AdamW(net.parameters(), args.lr, weight_decay=.006)
         best, at, params = float("inf"), -1, None
         for epoch in range(args.epochs):
@@ -276,45 +300,54 @@ def train(args):
                   validation=describe(models, x[valid], y[valid]), test=describe(models, x[test], y[test]))
     print(report["test"], flush=True)
     (args.out / "metrics.json").write_text(json.dumps(report, indent=2, default=str, allow_nan=False))
-    torch.save(dict(version=VERSION, hidden=args.hidden, models=[m.state_dict() for m in models],
-                    mean=mean, scale=scale), args.out / "release.pt")
+    torch.save(dict(version=version, hidden=args.hidden, models=[m.state_dict() for m in models],
+                    mean=mean, scale=scale), args.out / f"{stage}.pt")
 
 
 class Policy:
     """A single neural forward pass per member, exactly 20 ms after the planned strike."""
 
+    version, width, actions = VERSION, WIDTH, 28
+
+    def configure_schema(self, checkpoint):
+        if checkpoint["version"] != self.version or not checkpoint["models"]:
+            raise ValueError("Incompatible arm policy")
+
     def __init__(self, path, threshold, strength):
         if not 0. <= threshold <= 1. or not 0. <= strength <= 1.8:
-            raise ValueError("Invalid learned release settings")
+            raise ValueError("Invalid learned arm settings")
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        if checkpoint["version"] != VERSION or not checkpoint["models"]:
-            raise ValueError("Incompatible arm policy")
+        self.configure_schema(checkpoint)
         self.mean, self.scale = checkpoint["mean"], checkpoint["scale"]
-        if (self.mean.shape != (WIDTH,) or self.scale.shape != (WIDTH,)
+        if (self.mean.shape != (self.width,) or self.scale.shape != (self.width,)
                 or not self.mean.isfinite().all() or not self.scale.isfinite().all()
                 or not torch.all(self.scale > 0.)):
             raise ValueError("Invalid arm normalizer")
         self.models = []
         for weights in checkpoint["models"]:
-            net = network(checkpoint["hidden"])
+            net = network(checkpoint["hidden"], self.width, self.actions)
             net.load_state_dict(weights)
             self.models.append(net.eval())
         self.threshold, self.strength = threshold, strength
 
-    def apply(self, p, j):
-        observation = observe(p, j)
-        if observation is None:
-            return None
+    def infer(self, observation):
         x = (torch.from_numpy(observation) - self.mean) / self.scale
         probability, command = estimate(self.models, x[None].clamp(-7., 7.))
         score = float(probability[0])
         if not np.isfinite(score) or not command.isfinite().all():
             raise ArithmeticError("Invalid arm command")
         active = bool(score >= self.threshold and self.strength)
-        if active:
-            delta = smooth_controls(command.numpy() * self.strength, p.limit / p.kp)[0]
+        return dict(probability=score, active=active), command.numpy() * self.strength
+
+    def apply(self, p, j):
+        observation = observe(p, j)
+        if observation is None:
+            return None
+        record, command = self.infer(observation)
+        if record["active"]:
+            delta = smooth_controls(command, p.limit / p.kp)[0]
             p.u[j:j+TICKS, 15:] += delta[:, 15:]
-        return dict(probability=score, active=active)
+        return record
 
 
 def main():
@@ -341,6 +374,11 @@ def main():
     fit.add_argument("--epochs", type=int, default=100)
     fit.add_argument("--batch", type=int, default=96)
     fit.add_argument("--lr", type=float, default=.0022)
+    for sub in (sample, fit):
+        arm = sub.add_mutually_exclusive_group()
+        arm.add_argument("--windup", action="store_true", help="Distill the pre-contact arm guard")
+        arm.add_argument("--windup-preview", dest="windup", action="store_const", const="preview",
+                         help="Include a single nominal arm forecast in the pre-contact student")
     args = parser.parse_args()
     if args.command == "collect":
         collect(args)

@@ -31,6 +31,8 @@ FILES = {
     "decision_policy",
     "timing_policy",
     "clearance_policy",
+    "windup_policy",
+    "pitch_policy",
     "excitation_profile",
     "follow",
     "continuation",

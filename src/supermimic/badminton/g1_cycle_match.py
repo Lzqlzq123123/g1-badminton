@@ -692,11 +692,15 @@ def make(args, player_class=None):
             getattr(args, "rally_lift", 0.0),
             getattr(args, "rally_variety", 0.0),
         )
+        strategy.attack_offers = getattr(args, "attack_offers", False)
+        if strategy.attack_offers and args.play != "duel":
+            raise ValueError("Attack proposals require two competitive players")
         for actor in players:
             actor.rally = strategy
             actor.extra_motions = extra
     elif (
         getattr(args, "rally_lift", 0.0)
+        or getattr(args, "attack_offers", False)
         or getattr(args, "rally_variety", 0.0)
         or getattr(args, "rally_jump", None) is not None
     ):
@@ -1075,6 +1079,7 @@ if __name__ == "__main__":
     p.add_argument("--duel-routes", type=int, default=3)
     p.add_argument("--extra-motions", type=int, default=0,
                    help="Add the best-ranked shot for each omitted movement, up to this budget")
+    p.add_argument("--attack-offers", action="store_true", help="Add physically screened flat attack intents")
     p.add_argument("--duel-scale", type=float, default=1.0)
     p.add_argument(
         "--duel-temperature",

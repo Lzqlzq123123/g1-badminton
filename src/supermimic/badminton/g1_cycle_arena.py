@@ -161,6 +161,7 @@ def sample(item):
             movement_return=getattr(match._args, "movement_return", False),
             court_return=getattr(match._args, "court_return", False),
             recovery_bonus=getattr(match._args, "recovery_bonus", 0.0),
+            forward_bonus=getattr(match._args, "forward_bonus", 0.0),
         )
     else:
         reward = credit(result, win, reply=match._args.reply_bonus, agility=match._args.agility_bonus)
@@ -186,6 +187,16 @@ def sample(item):
         },
     )
     record["cycles"] = sum(bool(s.get("bilateral_cycle")) for s in result["cycles"])
+    if getattr(match._args, "attack_offers", False):
+        from .g1_cycle_attack import forward_jump, movement_credit
+
+        record.update(
+            front_offered=sum(int(bool(d.get("attack_candidates"))) for d in result["decisions"]),
+            front_chosen=sum(int(bool(d.get("attack_chosen"))) for d in result["decisions"]),
+            forward_jumps=sum(forward_jump(c) for c in result["cycles"]),
+            earned_jumps=sum(forward_jump(c) and movement_credit(result, i) >= 1.
+                             for i, c in enumerate(result["cycles"])),
+        )
     record["action"] = [a["choice"] for a in data]
     return record, data
 
@@ -267,6 +278,11 @@ def train(args):
     match._args.reply_bonus = args.reply
     match._args.agility_bonus = args.agility
     match._args.recovery_bonus = recovery
+    match._args.forward_bonus = getattr(args, "forward_bonus", 0.)
+    if not 0. <= match._args.forward_bonus <= 5.:
+        raise ValueError("Invalid forward jump credit")
+    if match._args.forward_bonus and not getattr(match._args, "attack_offers", False):
+        raise ValueError("Expected --attack-offers in the preset to measure approach direction")
     match._goals = json.loads(Path(config["test_goals"]).read_text())
     match._players, match._docs = match.make(match._args)
     from .g1_cycle_history import RallyMemory
@@ -281,7 +297,7 @@ def train(args):
     match._args.court_return = getattr(args, "court_return", False)
     if match._args.court_return and not match._args.movement_return:
         raise ValueError("Court credit requires --movement-return")
-    if (match._args.movement_return or recovery) and not match._args.rally_memory:
+    if (match._args.movement_return or recovery or match._args.forward_bonus) and not match._args.rally_memory:
         raise ValueError("Movement reward requires a memory policy")
     net = net.share_memory()
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.008)
@@ -369,6 +385,9 @@ def train(args):
                 groups_with_signal=changed,
                 fit=fit,
             )
+            if config.get("attack_offers", False):
+                for key in ("front_offered", "front_chosen", "forward_jumps", "earned_jumps"):
+                    info[key] = sum(s[key] for s in points)
             with (args.out / "metrics.jsonl").open("a") as file:
                 print(json.dumps(info, allow_nan=False), file=file)
             print(
@@ -420,6 +439,8 @@ if __name__ == "__main__":
     p.add_argument("--lr", type=float, default=0.00185)
     p.add_argument("--win", type=float, default=1.65)
     p.add_argument("--lift-share", type=float, default=0.0, help="Fraction of extra defensive lifts")
+    p.add_argument("--forward-bonus", type=float, default=0.,
+                   help="Reward controlled forward jumps with two-foot push and recovery")
     p.add_argument("--recovery-bonus", type=float, default=0.0,
                    help="Bonus for a stable next contact after a jump or a run")
     p.add_argument("--reply", type=float, default=0.0, help="Additional reward for enabling a legal response")

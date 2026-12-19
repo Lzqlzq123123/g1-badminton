@@ -146,4 +146,8 @@ def grade(players, info, trace):
                 bilateral_cycle=bool(complete and push["bilateral"]),
             )
         )
+        if "attack_candidates" in entry:
+            from .g1_cycle_attack import distance as advance
+
+            strokes[-1]["advance_m"] = advance(side, q[start, 0], q[stop, 0])
     return strokes
