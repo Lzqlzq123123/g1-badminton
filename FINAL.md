@@ -20,6 +20,28 @@ python3 运行.py play --seed 914135799 --duration 32
 
 `verify` 会重新计算整局。成功时显示 `fight87b exact`。要保存审计文件，可追加 `--out 新目录名`。例如 `python3 运行.py verify --out 第87段复核` 会生成 `fight87b.check.json`、`fight87b/` 和 `fight87b_audit/`。为避免覆盖已有文件，输出目录须尚未创建。换种子只更换开局和扰动，不保证打出相同拍数。使用 `play --help` 可查看手动给出初始球位和速度的方法。
 
+### 从 Git 仓库恢复启动文件
+
+若本地交付目录里已有 `最终模型/`，但缺少启动文件，可以从完整克隆的仓库根目录执行以下命令。将 `D` 指向实际交付目录。命令只补齐缺失的文件，已有文件保持原样。
+
+```bash
+D="../G1羽毛球_20261219"
+(
+  set -eu
+  test -f "$D/最终模型/bundle.json"
+  if [ ! -e "$D/运行.py" ]; then
+    cp tools/运行.py "$D/运行.py"
+  fi
+  if [ ! -e "$D/G1_全身学生_代码.zip" ]; then
+    git archive --format=zip --prefix=g1-badminton/ \
+      --output="$D/G1_全身学生_代码.zip" 5a9293062df7442300a822e21ec71de37ac049ce
+  fi
+  G1_PYTHON="$PWD/.venv/bin/python" python3 "$D/运行.py" check
+)
+```
+
+[启动脚本](tools/运行.py)会校验终版源码压缩包和模型清单的 SHA-256。上面的提交固定了展示所用的源码。GitHub 自动生成的 ZIP 目录结构和校验值可能不同。若本地压缩工具生成的文件校验不一致，可按[迁移和验证](#迁移和验证)直接运行源码。
+
 ## 展示与实测
 
 原速部分持续 27.206 秒，双方触拍 19 次，过网 19 次，红方界内落地得分。视频全长 44.6 秒，结尾慢放的是同一局的第 2、7、16 拍。蓝方左手持拍，红方右手持拍。声音是依据触球时刻合成的。

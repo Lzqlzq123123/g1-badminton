@@ -51,4 +51,3 @@ extern "C" int deepest_floor(const mjData* d, int floor, const int* feet, int n,
     }
     return geom;
 }
-
