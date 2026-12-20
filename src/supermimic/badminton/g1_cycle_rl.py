@@ -227,6 +227,7 @@ class Course(Arena):
         self.agility = getattr(args, "agility", 0.0)
         self.propulsion = getattr(args, "propulsion", 0.)
         self.lunge = getattr(args, "lunge", 0.)
+        self.settlement_share = getattr(args, "settlement_share", 0.)
         if self.propulsion or self.lunge:
             from .load_measure import SoleLoad
 
@@ -600,6 +601,8 @@ class Course(Arena):
             - 0.15 * self.record[:, 7]
         )
         reward += self.agility * (0.85 * (inside & self.closed) + 0.60 / (1.0 + (error / 0.72).square()))
+        if self.settlement_share:
+            finish = self.agility * (0.85 * (inside & self.closed & ~self.fell))
         if self.propulsion or self.lunge:
             from .g1_cycle_push import lunge_credit, propulsion_credit
 
@@ -609,10 +612,14 @@ class Course(Arena):
                 push = propulsion_credit(measured, self.push_start, self.record,
                                          inside, self.closed, self.fell)
                 reward += self.propulsion * push["reward"]
+                if self.settlement_share:
+                    finish += self.propulsion * push["reward"]
             if self.lunge:
                 approach = lunge_credit(measured, self.push_start, self.record,
                                         inside, self.closed, self.fell, self.end - begin, self.peak_excess)
                 reward += self.lunge * approach["reward"]
+                if self.settlement_share:
+                    finish += self.lunge * approach["reward"]
         if self.movement_bonus:
             from .g1_cycle_options import movement_credit
 
@@ -624,6 +631,10 @@ class Course(Arena):
             reward += self.movement_bonus * mobility
         r, live, done, touch = [torch.stack(a) for a in list(zip(*buffer, strict=True))[4:]]
         r += reward * touch
+        if self.settlement_share:
+            from .g1_cycle_push import settlement_credit
+
+            r += settlement_credit(touch, live, done, finish, self.settlement_share)
         ret = dict(
             steps=int(self.end.sum()),
             policy_steps=int(live.sum()),
@@ -913,6 +924,11 @@ def train(args):
         raise ValueError(
             "Use a decision tick after the delay, aligned to the policy period, no later than 200 ms"
         )
+    share = getattr(args, "settlement_share", 0.)
+    if not 0. <= share <= 1. or (share and (
+        not args.agility or getattr(args, "impact_states", None) or getattr(args, "recovery_pairs", False)
+    )):
+        raise ValueError("Settlement credit requires full agility rollouts and a share in [0, 1]")
     lunge = getattr(args, "lunge", 0.)
     if not 0. <= lunge <= 6. or (lunge and (
         not args.agility or not args.joint_cost or getattr(args, "impact_states", None)
@@ -1225,6 +1241,8 @@ if __name__ == "__main__":
     p.add_argument("--repeat", type=int, default=4)
     p.add_argument("--margin", type=float, default=0.17)
     p.add_argument("--agility", type=float, default=0.0)
+    p.add_argument("--settlement-share", type=float, default=0.,
+                   help="Share of successful contact-and-recovery bonuses assigned at the last live step")
     p.add_argument("--lunge", type=float, default=0.,
                    help="Credit forward running, low returns and measured braking")
     p.add_argument("--propulsion", type=float, default=0.,

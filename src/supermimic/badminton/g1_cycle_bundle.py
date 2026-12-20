@@ -29,6 +29,7 @@ FILES = {
     "receive_policy",
     "readiness_policy",
     "decision_policy",
+    "offense_policy",
     "timing_policy",
     "clearance_policy",
     "windup_policy",

@@ -156,7 +156,8 @@ class Teacher:
             raise ArithmeticError("Failed to evaluate arm distance")
         return gap
 
-    def assess(self, p, j, *, diagnostics=None):
+    def preview(self, p, j):
+        """Return a local dynamics predictor over the current motor plan, if complete."""
         u = p.u[j : j + TICKS]
         sl = slice(j, j + TICKS + 1)
         ref = np.column_stack((p.nom[sl], p.speed[sl]))
@@ -181,6 +182,13 @@ class Teacher:
             gap = self.clearance(swept_arms(X) if self.swept else X[:, 1:, :36])
             return X, peak[:, 15:], signs, gap
 
+        return rollout
+
+    def assess(self, p, j, *, diagnostics=None):
+        rollout = self.preview(p, j)
+        if rollout is None:
+            return None
+        u = p.u[j : j + TICKS]
         _, peak, signs, gap = rollout(u[None])
         if diagnostics is not None:
             diagnostics.update(excess=float(peak.max()), gap=float(gap[0]))

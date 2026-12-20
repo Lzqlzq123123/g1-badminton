@@ -9,6 +9,27 @@ from __future__ import annotations
 import torch
 
 
+def settlement_credit(touch, live, done, amount, share):
+    """Move part of the contact-dependent success bonus to actual completion.
+
+    The undiscounted total is unchanged for each world. PPO can then assign
+    credit for the observed landing to actions taken after the strike. A
+    terminal can be a fall. Callers include only bonuses earned by finishing
+    successfully. Do not borrow a terminal or impact from padded samples.
+    """
+    if (not 0. <= share <= 1. or touch.ndim != 2 or not touch.shape[0]
+            or live.shape != touch.shape or done.shape != touch.shape
+            or amount.shape != (touch.shape[1],)
+            or any(x.dtype != torch.bool for x in (live, done, touch))):
+        raise ValueError("Expected paired contact, terminal and live masks and a valid share")
+    steps = touch.shape[0]
+    tick = torch.arange(steps, device=touch.device)[:, None]
+    hit = torch.where(live & touch, tick, steps).amin(0)
+    end = torch.where(live & done, tick, steps).amin(0)
+    portion = amount * share * ((hit < end) & (end < steps))
+    return (tick == end) * portion - (tick == hit) * portion
+
+
 def propulsion_credit(samples, initial_xy, record, inside, stable, fell):
     """Only consider the contiguous airborne interval containing physical impact.
 

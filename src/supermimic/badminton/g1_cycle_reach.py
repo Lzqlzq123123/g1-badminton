@@ -284,8 +284,14 @@ class Response:
                     "Arm guard requires an additive reactive controller and threshold 0.02 to 0.25"
                 )
             self.arm_guard = args.arm_guard
+        preview = getattr(args, "clearance_preview", False)
+        if preview and not getattr(args, "clearance_policy", None):
+            raise ValueError("Arm preview requires a learned clearance policy")
         if getattr(args, "clearance_policy", None):
-            from .g1_cycle_clearance import Policy
+            if preview:
+                from .g1_cycle_recheck import Screened as Policy
+            else:
+                from .g1_cycle_clearance import Policy
 
             if (not hasattr(self, "release") or getattr(args, "release_guard", 0.)
                     or getattr(args, "swept_release", False)):

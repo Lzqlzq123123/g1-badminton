@@ -388,6 +388,10 @@ def add_options(parser):
     parser.add_argument("--clearance-min", type=float, default=.4)
     parser.add_argument("--clearance-strength", type=float, default=1.)
     parser.add_argument(
+        "--clearance-preview", action="store_true",
+        help="Screen learned arm proposals with a 150 ms nominal dynamics rollout",
+    )
+    parser.add_argument(
         "--swept-release", action="store_true", help="Test mid-tick arm and shaft clearance after a stroke"
     )
     parser.add_argument(

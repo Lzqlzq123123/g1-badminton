@@ -134,6 +134,71 @@ def evaluate(p, y, active, gap):
     return report
 
 
+def shortlist(options, logits):
+    """Actor choice and best opposing class under the same actor."""
+    active = eligible(options)
+    if not len(active) or logits.shape != active.shape or not np.isfinite(logits).all():
+        raise ValueError("Invalid paired ranking request")
+    first = int(logits.argmax())
+    choices = np.flatnonzero(active != active[first])
+    if len(choices):
+        return [first, int(choices[logits[choices].argmax()])]
+    return [first]
+
+
+class PairChoice:
+    """Compare one executable attack to one regular stroke with shared weights."""
+
+    def __init__(self, path, threshold=0.):
+        data = torch.load(path, map_location="cpu", weights_only=True)
+        if (data["version"] != VERSION or tuple(data["labels"]) != LABELS
+                or not data["states"] or not 0. <= threshold <= 5.):
+            raise ValueError("Incompatible paired attack policy")
+        self.threshold = threshold
+        self.table = data["table"]
+        self.mean, self.scale = data["mean"], data["scale"]
+        if (self.mean.shape != (SUPPORT + WIDTH + 2 + 16,) or self.scale.shape != self.mean.shape
+                or not self.mean.isfinite().all() or not self.scale.isfinite().all()
+                or not (self.scale > 0.).all()):
+            raise ValueError("Invalid attack normalizer")
+        self.models = []
+        for state in data["states"]:
+            net = make(len(self.mean))
+            net.load_state_dict(state)
+            self.models.append(net.eval())
+
+    @torch.inference_mode()
+    def choose(self, support, logits, prior, names):
+        from .g1_cycle_contrast import observations
+
+        if (support.shape != (len(logits), SUPPORT + WIDTH) or prior.shape != logits.shape
+                or len(names) != len(logits) or not np.isfinite(support).all()
+                or not np.isfinite(prior).all()):
+            raise ValueError("Inconsistent paired offers")
+        ids = shortlist(support[:, SUPPORT:], logits)
+        if len(ids) == 1:
+            return ids[0], dict(offense_pair=False)
+        # Normalize against all options, as in the counterfactual collector.
+        raw = observations(support, logits, prior)[ids]
+        z = torch.from_numpy(features(raw, np.asarray(names)[ids], self.table))
+        z = ((z - self.mean) / self.scale).clamp(-4., 4.)
+        scores = advantage(torch.stack([net(z).sigmoid() for net in self.models]))
+        delta = float(scores[1] - scores[0])
+        switch = delta > self.threshold
+        return ids[int(switch)], dict(offense_pair=True, offense_switch=switch, offense_delta=delta)
+
+
+def configure(players, args):
+    path = getattr(args, "offense_policy", None)
+    threshold = getattr(args, "offense_min", 0.)
+    if not path or (args.play != "duel" or not args.relative_starts or not args.attack_offers
+                    or getattr(args, "duel_temperature", 0.) or getattr(args, "decision_scale", 0.)):
+        raise ValueError("Paired offense requires deterministic relative-start attack offers")
+    policy = PairChoice(path, threshold)
+    for p in players:
+        p.offense_model = policy
+
+
 def train(a):
     torch.set_num_threads(1)
     if min(a.epochs, a.members) <= 0 or a.chunks < 0:
@@ -195,4 +260,3 @@ if __name__ == "__main__":
     p.add_argument("--chunks", type=int, default=0)
     p.add_argument("--seed", type=int, default=950416)
     train(p.parse_args())
-

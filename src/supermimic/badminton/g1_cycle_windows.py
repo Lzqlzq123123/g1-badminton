@@ -57,4 +57,3 @@ def assess(players, decisions, hits):
                 within=bool(joint <= .10 and body <= .02 and ground <= .04),
             )
     return result
-

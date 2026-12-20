@@ -382,7 +382,11 @@ class Duel:
         rerank = getattr(p, "decision_model", None) is not None and not self.collect
         if rerank and p.decision_recovery:
             rerank = p.latest is not None
-        if getattr(p, "log_support", False) or chain or rerank:
+        offense = getattr(p, "offense_model", None)
+        comparison = {}
+        if offense is not None and (self.collect or rerank or self.temperature):
+            raise ValueError("Paired choices cannot replace sampled or reranked PPO actions")
+        if getattr(p, "log_support", False) or chain or rerank or offense is not None:
             from .g1_cycle_readiness import inputs
 
             support = inputs(p, now, selected, x)
@@ -410,6 +414,9 @@ class Duel:
                 original = int(logits.argmax())
                 logits, difference = p.decision_model.score(support, logits, prior, p.decision_scale)
             k = self.draw(logits)
+            if offense is not None:
+                names = [p.names[s[2]] for s in selected for _ in DIRECTIONS]
+                k, comparison = offense.choose(support, logits.numpy(), prior, names)
             probe = getattr(self, "intervention", None)
             if probe is not None:
                 k = probe(p, rival, now, selected, x, prior, logits.numpy(), request, k)
@@ -418,7 +425,7 @@ class Duel:
             del self.previous[:-2]
         rank, angle = divmod(k, len(DIRECTIONS))
         target = dict(style="duel", predicted_landing=end[k, :2], predicted_net_height=float(end[k, 3]))
-        audit = dict(duel_alternatives=len(logits), duel_rank=rank, duel_steer=angle)
+        audit = dict(duel_alternatives=len(logits), duel_rank=rank, duel_steer=angle, **comparison)
         if launch is not None:
             audit.update(forward_max=float(bonus.max()), forward_selected=float(bonus[k]),
                          forward_probability=forecast[rank].tolist())

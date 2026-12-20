@@ -619,6 +619,10 @@ def make(args, player_class=None):
         from .g1_cycle_rerank import configure as configure_decisions
 
         configure_decisions(players, args)
+    if getattr(args, "offense_policy", None) or getattr(args, "offense_min", 0.):
+        from .g1_cycle_offense import configure as configure_offense
+
+        configure_offense(players, args)
     if getattr(args, "forward_policy", None) or getattr(args, "forward_gain", 0.):
         from .g1_cycle_forward import configure as configure_forward
 
@@ -1092,6 +1096,8 @@ if __name__ == "__main__":
     p.add_argument("--extra-motions", type=int, default=0,
                    help="Add the best-ranked shot for each omitted movement, up to this budget")
     p.add_argument("--attack-offers", action="store_true", help="Add physically screened flat attack intents")
+    p.add_argument("--offense-policy", type=Path, help="Compare attack and control from the same state")
+    p.add_argument("--offense-min", type=float, default=0., help="Minimum predicted gain to override the actor")
     p.add_argument("--forward-policy", type=Path, help="Predict a complete forward running jump before takeoff")
     p.add_argument("--forward-gain", type=float, default=0., help="Scale for the measured attack prior")
     p.add_argument("--duel-scale", type=float, default=1.0)

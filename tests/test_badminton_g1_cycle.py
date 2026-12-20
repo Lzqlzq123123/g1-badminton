@@ -7249,3 +7249,155 @@ def test_per_stroke_limits_stop_at_next_same_side_approach_and_grade_misses():
     log.self_depth = depth[1:]
     with pytest.raises(ValueError):
         assess([player, player], d, [])
+
+
+def test_followthrough_screen_requires_net_improvement_across_wrist_and_clearance():
+    from supermimic.badminton.g1_cycle_recheck import select
+
+    states = np.zeros((5, 16, 71))
+    peak = np.zeros((5, 14))
+    efforts = np.zeros(5)
+    gap = np.array([-.011, -.007, .015, .013, -.008])
+    assert select(states, peak, gap, efforts) == 0
+    gap[0] = -.024
+    peak[2, 6] = .11
+    assert select(states, peak, gap, efforts) == 3
+    states[3, -1, 0] = .05
+    assert select(states, peak, gap, efforts) == 1
+    gap[1] = gap[4] = -.024
+    assert select(states, peak, gap, efforts) == 0
+    gap.fill(.01)
+    peak[0, 5] = .13
+    peak[4, 5] = .12
+    assert select(states, peak, gap, efforts) == 1
+    states[3, 5, 22] = np.nan
+    with pytest.raises(ArithmeticError):
+        select(states, peak, gap, efforts)
+
+
+def test_learned_followthrough_preview_keeps_zero_and_never_writes_future_observations(tmp_path):
+    from types import SimpleNamespace
+    import torch
+    from supermimic.badminton.g1_cycle_clearance import network, VERSION, WIDTH
+    from supermimic.badminton.g1_cycle_recheck import Screened
+
+    net = network(32)
+    with torch.no_grad():
+        for param in net.parameters():
+            param.zero_()
+        net[-1].bias[0] = 8.
+        net[-1].bias[3:] = .12
+    weights = tmp_path / "screen.pt"
+    torch.save(dict(version=VERSION, hidden=32, models=[net.state_dict()],
+                    mean=torch.zeros(WIDTH), scale=torch.ones(WIDTH)), weights)
+    p = SimpleNamespace(hand="right", d=SimpleNamespace(qpos=np.zeros(36), qvel=np.zeros(35)),
+                        u=np.zeros((18, 29)), nom=np.zeros((19, 36)), speed=np.zeros((19, 35)),
+                        limit=np.ones(29) * 40., kp=np.ones(29) * 50.)
+    policy = Screened(weights, .5, 1.)
+    assert policy.apply(p, 4) is None
+    assert not policy.engines
+    def rollout(u):
+        assert u.shape == (5, 15, 29)
+        assert not u[0].any() and not u[:, :, :15].any()
+        assert u[1:, :, 15:].any() and not p.u.any()
+        return np.zeros((5, 16, 71)), np.zeros((5, 14)), None, np.array([-.06, -.03, .005, -.08, -.03])
+
+    policy.engines[p.hand] = SimpleNamespace(preview=lambda robot, tick: rollout)
+    result = policy.apply(p, 3)
+    assert result["active"] and result["option"] == 2
+    assert result["gap"] == [-.06, .005]
+    assert p.u[3:18, 15:].any() and not p.u[:, :15].any()
+    assert not p.u[:3].any() and not p.nom.any() and not p.speed.any()
+    assert not p.d.qpos.any() and not p.d.qvel.any()
+    policy.threshold = 1.
+    assert not policy.apply(p, 2)["active"]
+
+
+def test_split_credit_preserves_the_contact_return_and_handles_asynchronous_terminals():
+    import torch
+    from supermimic.badminton.g1_cycle_push import settlement_credit
+
+    tick = torch.arange(6)[:, None]
+    end = torch.tensor([6, 3, 5, 4, 3])
+    live = tick < end
+    done = tick >= end - 1
+    touch = tick == torch.tensor([1, 1, 4, 7, 5])
+    amount = torch.tensor([8., 4., 12., 7., 2.])
+    adjustment = settlement_credit(touch, live, done, amount, .75)
+    want = torch.zeros((6, 5))
+    want[1, :2] = torch.tensor([-6., -3.])
+    want[5, 0], want[2, 1] = 6., 3.
+    torch.testing.assert_close(adjustment, want)
+    torch.testing.assert_close(adjustment.sum(0), torch.zeros(5))
+    assert not adjustment[~live].any()
+    assert not settlement_credit(touch, live, done, amount, 0.).any()
+    # A truncated rollout without a terminal keeps the original credit.
+    assert not settlement_credit(touch, live, torch.zeros_like(done), amount, 1.).any()
+    with pytest.raises(ValueError):
+        settlement_credit(touch, live, done, amount, 1.2)
+    with pytest.raises(ValueError):
+        settlement_credit(touch, live, done[:-1], amount, .5)
+
+
+def test_split_credit_never_duplicates_reward_across_padded_terminal_or_multiple_hits():
+    import torch
+    from supermimic.badminton.g1_cycle_push import settlement_credit
+
+    live = torch.ones((6, 2), dtype=torch.bool)
+    done = torch.arange(6)[:, None] >= torch.tensor([3, 1])
+    touch = torch.zeros_like(done)
+    touch[1, 0] = touch[2, 0] = touch[2, 1] = True
+    expected = torch.zeros((6, 2))
+    expected[1, 0], expected[3, 0] = -2., 2.
+    actual = settlement_credit(touch, live, done, torch.tensor([2., 8.]), 1.)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_pair_shortlist_considers_only_the_best_offer_of_each_class():
+    from supermimic.badminton.g1_cycle_offense import shortlist
+
+    x = _fast_duel_candidates()
+    assert shortlist(x, np.array([.4, .3, .35])) == [0, 2]
+    assert shortlist(x, np.array([.1, .3, .5])) == [2, 0]
+    assert shortlist(x[1:], np.array([.1, .3])) == [1]
+    with pytest.raises(ValueError):
+        shortlist(x, np.array([.1, np.nan, .3]))
+
+
+def test_paired_offense_uses_training_features_and_requires_enough_gain(tmp_path):
+    import torch
+    from supermimic.badminton.g1_cycle_offense import PairChoice, make, VERSION, LABELS
+
+    path = tmp_path / "offense.pt"
+    model = make(116)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.zero_()
+        # Feature 100 is the fast-attack flag in features(). Connect it
+        # directly to the prediction of a completed, clean attack.
+        model[0].weight[0, 100] = 2.
+        model[3].weight[0, 0] = 2.
+        model[-1].weight[-2, 0] = 1.
+    pack = dict(version=VERSION, states=[model.state_dict()], table={}, labels=LABELS,
+                mean=torch.zeros(116), scale=torch.ones(116))
+    torch.save(pack, path)
+    policy = PairChoice(path)
+    support = np.column_stack((np.zeros((3, 58)), _fast_duel_candidates()))
+    prior = np.zeros(3, np.float32)
+    logits = np.array([.1, .8, .9], np.float32)
+    names = ["one", "two", "three"]
+    k, d = policy.choose(support, logits, prior, names)
+    assert k == 0 and d["offense_switch"] and d["offense_delta"] > 0.
+    policy.threshold = d["offense_delta"]
+    k, d = policy.choose(support, logits, prior, names)
+    assert k == 2 and not d["offense_switch"]
+    k, d = policy.choose(support[1:], logits[1:], prior[1:], names[1:])
+    assert k == 1 and not d["offense_pair"]
+    with pytest.raises(ValueError):
+        policy.choose(support, logits, prior, names[1:])
+    with pytest.raises(ValueError):
+        PairChoice(path, -.01)
+    pack["scale"][0] = 0.
+    torch.save(pack, path)
+    with pytest.raises(ValueError):
+        PairChoice(path)
