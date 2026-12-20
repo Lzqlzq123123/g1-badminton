@@ -2,13 +2,13 @@
 
 两台 29 自由度 G1 在 MuJoCo 中使用球拍击打同一只羽毛球。这里保存了从视频动作重建、运动控制训练、全身轨迹优化到对抗策略和仿真评估的研究代码。
 
-**[全身学生训练、泛化实测和复跑](CYCLE.md)** · [早期技术报告](REPORT.md) · [羽毛球模块](src/supermimic/badminton) · [测试](tests) · [上游说明](SUPERMIMIC.md)
+**[第 87 段终版模型与复现](FINAL.md)** · [训练与实验记录](CYCLE.md) · [早期技术报告](REPORT.md) · [羽毛球模块](src/supermimic/badminton) · [测试](tests) · [上游说明](SUPERMIMIC.md)
 
 ## 运行模式
 
 | 模式 | 输入及限制 | 入口 |
 |---|---|---|
-| 全身学生闭环对练 | 三维位置观测、步法选择、全身动作蒸馏、末端纠偏和残差 PPO。配套模型包可重新发球或续训 | [g1_cycle_bundle.py](src/supermimic/badminton/g1_cycle_bundle.py) |
+| 全身学生闭环对练 | 三维位置观测、步法选择、全身动作蒸馏、末端纠偏和残差 PPO。终版模型包可复核第 87 段或重新发球 | [g1_cycle_bundle.py](src/supermimic/badminton/g1_cycle_bundle.py) |
 | 引导模仿（第 34、35 段） | 使用完整视频的骨架、未来击球时刻和预优化控制计划，执行时根据球态修正挥拍 | [g1_rally.py](src/supermimic/badminton/g1_rally.py) |
 | 状态闭环对抗（第 33 段） | 读取仿真球的三维位置与速度，结合有限技能库及战术策略选择回球 | [g1_exchange.py](src/supermimic/badminton/g1_exchange.py) |
 
