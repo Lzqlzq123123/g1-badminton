@@ -619,6 +619,10 @@ def make(args, player_class=None):
         from .g1_cycle_rerank import configure as configure_decisions
 
         configure_decisions(players, args)
+    if getattr(args, "forward_policy", None) or getattr(args, "forward_gain", 0.):
+        from .g1_cycle_forward import configure as configure_forward
+
+        configure_forward(players, args)
     if getattr(args, "timing_policy", None):
         from .g1_cycle_timing import configure as configure_timing
 
@@ -866,6 +870,10 @@ def point(players, opening, homes, seed, args, save=False):
     if any(getattr(p, "surface_observer", None) is not None for p in players):
         info["material"] = [p.support_report for p in players]
     info["cycles"] = grade(players, info, trace)
+    if getattr(args, "stroke_audit", False):
+        from .g1_cycle_windows import assess
+
+        info["stroke_audit"] = assess(players, info["aim"], info["hits"])
     info["motor_audit"] = [p.motion_log.diagnostics(p) for p in players]
     return trace, info
 
@@ -908,6 +916,8 @@ def run(job):
         decisions=info["aim"],
         velocities=[r["outgoing"] for r in info["hits"]],
     )
+    if "stroke_audit" in info:
+        result["stroke_audit"] = info["stroke_audit"]
     if "material" in info:
         result["material"] = info["material"]
     if _args.play == "duel":
@@ -984,6 +994,8 @@ if __name__ == "__main__":
     p.add_argument("--lift-reflex", type=Path)
     p.add_argument("--wrist", type=Path, action="append")
     p.add_argument("--wrist-strength", type=float, default=1.0)
+    p.add_argument("--stroke-audit", action="store_true",
+                   help="After play, attribute limit excursions to each attempted stroke at 200 Hz")
     p.add_argument("--watch", type=int, default=0)
     p.add_argument(
         "--handoff-delay", type=int, default=0,
@@ -1080,6 +1092,8 @@ if __name__ == "__main__":
     p.add_argument("--extra-motions", type=int, default=0,
                    help="Add the best-ranked shot for each omitted movement, up to this budget")
     p.add_argument("--attack-offers", action="store_true", help="Add physically screened flat attack intents")
+    p.add_argument("--forward-policy", type=Path, help="Predict a complete forward running jump before takeoff")
+    p.add_argument("--forward-gain", type=float, default=0., help="Scale for the measured attack prior")
     p.add_argument("--duel-scale", type=float, default=1.0)
     p.add_argument(
         "--duel-temperature",

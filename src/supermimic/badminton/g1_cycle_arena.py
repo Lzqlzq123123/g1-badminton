@@ -201,10 +201,10 @@ def sample(item):
     return record, data
 
 
-def games(count, first, win, repeat=1, *, lift_share=0.):
+def games(count, first, win, repeat=1, *, lift_share=0., smash_share=0.):
     # Independent serves, mixed court positions and perturbed known overheads.
-    if not 0. <= lift_share <= 1.:
-        raise ValueError("Expected a lift share in [0,1]")
+    if not (0. <= lift_share <= 1. and 0. <= smash_share <= 1. and lift_share + smash_share <= 1.):
+        raise ValueError("Invalid lift and smash mixture")
     if repeat < 1 or count % repeat:
         raise ValueError("Incomplete launch groups")
     for i in range(count // repeat):
@@ -218,9 +218,11 @@ def games(count, first, win, repeat=1, *, lift_share=0.):
         if zone == "drill" and rng.uniform() < 0.50:
             key = "ret62_left" if hand == "left" else "ret61_right"
         level = float(rng.uniform(0.63, 1.46))
-        if lift_share and rng.random() < lift_share:
-            zone = "defensive_lift"
-            key = "get71_" + hand
+        if lift_share or smash_share:
+            u = rng.random()
+            if u < lift_share + smash_share:
+                zone = "defensive_lift" if u < lift_share else "fast_smash"
+                key = "get71_" + hand
         for replica in range(repeat):
             yield (key, seed, None if zone == "drill" else str(zone), level, win, replica)
 
@@ -260,7 +262,9 @@ def train(args):
         raise ValueError("Invalid PPO dimensions")
     recovery = getattr(args, "recovery_bonus", 0.0)
     lift_share = getattr(args, "lift_share", 0.0)
-    if not 0. <= recovery <= 4. or not 0. <= lift_share <= 1.:
+    smash_share = getattr(args, "smash_share", 0.0)
+    if not (0. <= recovery <= 4. and 0. <= lift_share <= 1. and 0. <= smash_share <= 1.
+            and lift_share + smash_share <= 1.):
         raise ValueError("Invalid recovery bonus or defensive lift sampling share")
     started = monotonic()
     torch.set_num_threads(1)
@@ -321,7 +325,8 @@ def train(args):
             first = args.seed + it * (args.points // args.repeat)
             points = []
             samples = []
-            group = games(args.points, first, args.win, args.repeat, lift_share=lift_share)
+            group = games(args.points, first, args.win, args.repeat, lift_share=lift_share,
+                          smash_share=smash_share)
             for summary, data in pool.map(sample, group):
                 points.append(summary)
                 samples.extend(data)
@@ -438,6 +443,7 @@ if __name__ == "__main__":
     p.add_argument("--duration", type=float, default=17.0)
     p.add_argument("--lr", type=float, default=0.00185)
     p.add_argument("--win", type=float, default=1.65)
+    p.add_argument("--smash-share", type=float, default=0., help="Fraction of independent fast smash openings")
     p.add_argument("--lift-share", type=float, default=0.0, help="Fraction of extra defensive lifts")
     p.add_argument("--forward-bonus", type=float, default=0.,
                    help="Reward controlled forward jumps with two-foot push and recovery")

@@ -33,6 +33,7 @@ FILES = {
     "clearance_policy",
     "windup_policy",
     "pitch_policy",
+    "forward_policy",
     "excitation_profile",
     "follow",
     "continuation",

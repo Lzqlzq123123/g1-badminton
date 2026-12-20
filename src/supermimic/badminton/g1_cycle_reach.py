@@ -381,14 +381,18 @@ class Response:
                 self.body_shift = change[:2]
                 self.blended = dict(partner=partner, weight=weight)
         self.parent = str(self.law.get(name + "_parent", name))
-        self.wrists = wrist_stages(self.correctors, name, self.parent, p.docs[i]["point"][2])
+        self.isolated = bool(getattr(p, "parry_isolated", False) and p.parry[i])
+        if self.isolated:
+            self.parent = name
+        self.wrists = ([] if self.isolated else
+                       wrist_stages(self.correctors, name, self.parent, p.docs[i]["point"][2]))
         self.swing_key = name if name in self.swings else self.parent
         self.relative = np.zeros(2)
         if self.parent != name:
             if self.parent not in p.names:
                 raise ValueError("Unknown parent goal " + self.parent)
             self.relative = p.points[i, :2] - p.points[p.names.index(self.parent), :2]
-        if self.guard is not None:
+        if self.guard is not None and not self.isolated:
             self.guard.apply(p, i, end, self.parent)
         self.swing = self.swings.get(self.swing_key)
         if (

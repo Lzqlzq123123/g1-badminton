@@ -81,6 +81,30 @@ def propose(forecast, base, drag):
     )
 
 
+def eligible(x):
+    """Mark planned fast downward attacks in side-normalized duel features.
+
+    This predicate is evaluated before a stroke. It never decides whether
+    takeoff or impact has occurred. The physical labels are computed later.
+    """
+    from .g1_cycle_duel import WIDTH
+
+    x = np.asarray(x)
+    if x.ndim != 2 or x.shape[1] < WIDTH or not np.isfinite(x).all():
+        raise ValueError("Expected finite duel proposals")
+    return (
+        (x[:, 11] * 25.0 > 29.)
+        & (x[:, 13] < 0.)
+        & (x[:, 5] * 5.0 > -4.42)
+        & (x[:, 5] < 0.)
+        & (x[:, 7] * 2.5 >= 1.65)
+        & (x[:, 22] > 0.)
+        & (x[:, 22] <= 1.)
+        & (np.abs(x[:, 23]) <= 1.)
+        & (x[:, 25] * 2.0 >= 1.54)
+    )
+
+
 def distance(side, start, end):
     """Signed progress to the net between measured start and takeoff."""
     if side not in (0, 1) or not np.isfinite([start, end]).all():

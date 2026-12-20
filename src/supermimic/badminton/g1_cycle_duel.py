@@ -389,6 +389,10 @@ class Duel:
         if chain:
             movement, risk = readiness.score(support)
             prior = adjust_prior(prior, movement, p.readiness_gain)
+        launch = getattr(p, "forward_model", None)
+        if launch is not None:
+            bonus, forecast = launch.score(p, selected, x)
+            prior = prior + p.forward_gain * bonus
         use_memory = getattr(self.network, "width", WIDTH) != WIDTH
         if use_memory:
             from .g1_cycle_history import expand
@@ -415,6 +419,9 @@ class Duel:
         rank, angle = divmod(k, len(DIRECTIONS))
         target = dict(style="duel", predicted_landing=end[k, :2], predicted_net_height=float(end[k, 3]))
         audit = dict(duel_alternatives=len(logits), duel_rank=rank, duel_steer=angle)
+        if launch is not None:
+            audit.update(forward_max=float(bonus.max()), forward_selected=float(bonus[k]),
+                         forward_probability=forecast[rank].tolist())
         if rerank:
             audit.update(decision_switch=k != original, decision_gain=float(difference[k]))
         if support is not None and getattr(p, "log_support", False):

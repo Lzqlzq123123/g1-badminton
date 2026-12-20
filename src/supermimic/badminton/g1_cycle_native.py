@@ -194,7 +194,7 @@ ZONES = {"front": (0.25, 2.25), "middle": (2.25, 4.50), "deep": (4.50, 6.69)}
 
 
 TWINS = ("twin_drop", "twin_clear")
-SERVES = (*ZONES, "loft", *TWINS, "defensive_lift")
+SERVES = (*ZONES, "loft", *TWINS, "defensive_lift", "fast_smash")
 
 
 def twin_feed(hand, seed, zone):
@@ -296,6 +296,30 @@ def defensive_lift(hand, seed):
     raise ArithmeticError("Could not draw a legal defensive lift")
 
 
+def fast_smash(hand, seed):
+    """A varied, central smash from free launch states independent of the robot.
+
+    Reject faults using only the air model. Include steep and flat attacks,
+    including balls out of immediate reach. The tracker receives positions
+    at its usual latency. No hand target or impact time enters the policy.
+    """
+    if hand not in ("left", "right"):
+        raise ValueError("Unknown receiving hand")
+    direction = 1 if hand == "left" else -1
+    rng = np.random.default_rng(seed + 951637)
+    for _ in range(128):
+        x = rng.uniform([2.05, -.48, 1.94, -46.0, -3.1, -8.4],
+                        [2.87, .48, 2.29, -32.0, 3.1, -3.7])
+        x[[0, 3]] *= direction
+        air = Air(0., x[:3], x[3:])
+        t, fault = air.fault()
+        if fault == "ground" and air.net() is not None:
+            landing = air.state(t)
+            if -6.70 <= direction * landing[0] < 0. and abs(landing[1]) <= 2.59:
+                return x
+    raise ArithmeticError("Could not draw a legal smash")
+
+
 def court_feed(hand, seed, zone):
     """An independent test server. It knows neither the skills nor the pose.
 
@@ -309,6 +333,8 @@ def court_feed(hand, seed, zone):
         return high_clear(hand, seed)
     if zone == "defensive_lift":
         return defensive_lift(hand, seed)
+    if zone == "fast_smash":
+        return fast_smash(hand, seed)
     if hand not in ("left", "right") or zone not in ZONES:
         raise ValueError("Choose a hand and a singles court zone")
     sign = 1.0 if hand == "left" else -1.0

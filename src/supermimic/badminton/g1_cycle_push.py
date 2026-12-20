@@ -53,3 +53,43 @@ def propulsion_credit(samples, initial_xy, record, inside, stable, fell):
     reward = .67 * cycle + smash * motion * (.12 + .43 * support)
     return dict(reward=reward, cycle=cycle, bilateral=both, smash=smash,
                 overlap=overlap * .01, impulse=impulse, approach=approach)
+
+
+def lunge_credit(samples, initial_xy, record, inside, stable, fell, end, excess):
+    """Reward measured change of support, approach and braking on low returns.
+
+    Rows use the same 100 Hz force and impact channels as propulsion_credit.
+    End is exclusive and relative to the observation window. Each world
+    stops independently. Never borrow a contact after the end of a rollout.
+    """
+    if samples.ndim != 3 or samples.shape[2] != 7 or samples.shape[0] < 1:
+        raise ValueError("Expected a nonempty measured footwork segment")
+    t, n = samples.shape[:2]
+    if (initial_xy.shape != (n, 2) or record.shape != (n, 9)
+            or any(x.shape != (n,) for x in (inside, stable, fell, end, excess))):
+        raise ValueError("Inconsistent low interception batch")
+    clock = torch.arange(t, device=samples.device)[:, None]
+    world = torch.arange(n, device=samples.device)
+    contact = (samples[..., 3] > .5) & (clock < end)
+    hit = torch.where(contact, clock, t).amin(0)
+    at = hit.clamp_max(t - 1)
+    low = ((hit < t) & (record[:, 0] > .5) & (record[:, 3] > .12)
+           & (record[:, 3] <= 1.36) & (end <= t) & (end - hit >= 20))
+    advance = -initial_xy[:, 0].sign() * (samples[at, world, 4] - initial_xy[:, 0])
+    before = clock <= hit
+    peak = torch.where(before, samples[..., 6], 0.).amax(0)
+    # Require both feet to bear load separately during the running phase.
+    # Three consecutive ticks reject single contact spikes.
+    load = samples[..., 1:3].clamp_min(0.)
+    single = (load >= 80.) & (load.flip(2) < 25.) & before[..., None]
+    switched = (single[2:] & single[1:-1] & single[:-2]).any(0).all(1)
+    tail = (clock < end) & (clock >= end - 16)
+    shared = (tail & (load >= 25.).all(2)).sum(0)
+    speed = torch.where(tail, samples[..., 6], 0.).amax(0)
+    stopped = (shared >= 8) & (speed <= .43)
+    good = low & inside & stable & ~fell & (excess <= .10)
+    complete = good & switched & stopped & (advance >= .80) & (peak >= 2.)
+    reach = ((advance - .25) / .9).clamp(0., 1.) * ((peak - 1.) / 1.4).clamp(0., 1.)
+    reward = good * reach * (.18 + .26 * switched + .24 * stopped) + .55 * complete
+    return dict(low=low, good=good, switched=low & switched, stopped=good & stopped,
+                complete=complete, reward=reward, advance=advance, peak=peak)

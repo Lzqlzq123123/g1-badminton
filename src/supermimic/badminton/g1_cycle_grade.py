@@ -18,6 +18,7 @@ class MotionLog:
         self.samples = []
         self.pending = None
         self.depth = 0.0
+        self.self_depth = []
         self.worst = None
 
     def observe(self, p, k):
@@ -25,6 +26,7 @@ class MotionLog:
             self.pending = (k * p.dt, p.d.qpos.copy(), p.d.qvel.copy())
         elif k % 10 == 1 and self.pending is not None:
             load, gap, depth, pair = self.meter.measure(p.d)
+            self.self_depth.append(depth)
             if depth > self.depth:
                 self.depth = depth
                 self.worst = dict(t=self.pending[0], parts=[p.m.geom(x).name for x in pair])

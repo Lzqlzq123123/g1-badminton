@@ -163,6 +163,15 @@ def playable(centres, finish, direction):
     )
 
 
+def feasible_parry(special, steps, incoming, gap, radius):
+    """Short blocks are local strokes. Check only the current flight estimate."""
+    if not 0. < radius <= .55:
+        raise ValueError("Invalid short block reach")
+    return (~special | ((steps == 0) & (np.abs(incoming[:, 3]) >= 8.6)
+                        & (incoming[:, 5] < -.6) & (incoming[:, 2] >= .52)
+                        & (gap <= radius)))
+
+
 def options(p, now, state, valid, free, reach, drag, frame=None, *, scored=False):
     """Compute contact candidates from the observed shuttle alone."""
     if state[2] <= 0.013 or abs(state[3]) < 1.0e-6:
@@ -196,6 +205,9 @@ def options(p, now, state, valid, free, reach, drag, frame=None, *, scored=False
         good &= playable(centres, finish, np.sign(state[3]))
     ii, js, centres, first = (a[good] for a in (ii, js, centres, first))
     ix, k, gap = arrivals(path, grid, centres, first, reach, window=getattr(p, "contact_window", 0))
+    if len(ix) and getattr(p, "parry_reach", 0.):
+        keep = feasible_parry(p.parry[ii[ix]], js[ix], path[k], gap, p.parry_reach)
+        ix, k, gap = ix[keep], k[keep], gap[keep]
     if not len(ix):
         return []
     ii, js = ii[ix], js[ix]
@@ -231,6 +243,12 @@ def configure(players, args):
         runup = RunUp(args.runup_policy, getattr(args, "runup_strength", 1.0))
     for p in players:
         p.runup = runup
+        p.parry_reach = getattr(args, "parry_reach", 0.)
+        p.parry_isolated = getattr(args, "parry_isolated", False)
+        if not 0. <= p.parry_reach <= .55 or (p.parry_isolated and not p.parry_reach):
+            raise ValueError("Expected a bounded short block reach")
+        if p.parry_reach:
+            p.parry = np.array([name.startswith("parry") for name in p.names])
         gain = getattr(args, "joint_brake", 0.0)
         p.joint_brake = None
         if gain:
@@ -303,6 +321,10 @@ def add_start_options(parser):
 
 
 def add_options(parser):
+    parser.add_argument("--parry-reach", type=float, default=0.,
+                        help="Gate short blocks by forecast speed, height and reach (m)")
+    parser.add_argument("--parry-isolated", action="store_true",
+                        help="Use only the distilled local regulator on short blocks")
     parser.add_argument(
         "--lazy-motions", action="store_true", help="Generate each worker's feedback plans on first use"
     )

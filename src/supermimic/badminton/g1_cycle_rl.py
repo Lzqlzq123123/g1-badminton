@@ -226,7 +226,8 @@ class Course(Arena):
         self.preparation = getattr(args, "preparation", 0.0)
         self.agility = getattr(args, "agility", 0.0)
         self.propulsion = getattr(args, "propulsion", 0.)
-        if self.propulsion:
+        self.lunge = getattr(args, "lunge", 0.)
+        if self.propulsion or self.lunge:
             from .load_measure import SoleLoad
 
             self.pressure_meter = SoleLoad(self.m, self.n, self.foot_capsules, self.stream)
@@ -493,7 +494,7 @@ class Course(Arena):
                 - self.size[:, :, 0]
                 - self.size[:, :, 1] * self.geom_rot[:, self.feet, 2, 2].abs()
             ).amin(dim=2)
-            if self.propulsion:
+            if self.propulsion or self.lunge:
                 load, _ = self.pressure_meter.read(self.data)
                 self.push_trace.append(torch.cat((
                     sole.amin(1, keepdim=True), load, (new & active & alive)[:, None],
@@ -551,7 +552,7 @@ class Course(Arena):
         self.training = train
         self.focus = train and self.args.focus != 1.0
         self.reset(amplitude, seed)
-        if self.propulsion:
+        if self.propulsion or self.lunge:
             self.push_trace = []
             self.push_start = self.q[:, :2].clone()
         if self.joint_cost or self.route_actor is not None:
@@ -599,13 +600,19 @@ class Course(Arena):
             - 0.15 * self.record[:, 7]
         )
         reward += self.agility * (0.85 * (inside & self.closed) + 0.60 / (1.0 + (error / 0.72).square()))
-        if self.propulsion:
-            from .g1_cycle_push import propulsion_credit
+        if self.propulsion or self.lunge:
+            from .g1_cycle_push import lunge_credit, propulsion_credit
 
-            push = propulsion_credit(torch.stack(self.push_trace), self.push_start, self.record,
-                                     inside, self.closed, self.fell)
+            measured = torch.stack(self.push_trace)
             self.push_trace.clear()
-            reward += self.propulsion * push["reward"]
+            if self.propulsion:
+                push = propulsion_credit(measured, self.push_start, self.record,
+                                         inside, self.closed, self.fell)
+                reward += self.propulsion * push["reward"]
+            if self.lunge:
+                approach = lunge_credit(measured, self.push_start, self.record,
+                                        inside, self.closed, self.fell, self.end - begin, self.peak_excess)
+                reward += self.lunge * approach["reward"]
         if self.movement_bonus:
             from .g1_cycle_options import movement_credit
 
@@ -623,6 +630,10 @@ class Course(Arena):
             mean_return=float(r.sum(0).mean()),
             **self.report(),
         )
+        if self.lunge:
+            ret["lunge"] = {key: int(approach[key].sum())
+                            for key in ("low", "good", "switched", "stopped", "complete")}
+            ret["lunge"]["weighted_reward"] = float(self.lunge * approach["reward"].mean())
         if self.propulsion:
             ret["takeoff"] = dict(
                 smash=int(push["smash"].sum()), cycle=int(push["cycle"].sum()),
@@ -795,6 +806,8 @@ class Reactive(Response):
     @torch.no_grad()
     def observe(self, p, j, state):
         super().observe(p, j, state)
+        if getattr(self, "isolated", False):
+            return
         if j % self.repeat == 0:
             dx = np.empty(70)
             import mujoco
@@ -900,6 +913,12 @@ def train(args):
         raise ValueError(
             "Use a decision tick after the delay, aligned to the policy period, no later than 200 ms"
         )
+    lunge = getattr(args, "lunge", 0.)
+    if not 0. <= lunge <= 6. or (lunge and (
+        not args.agility or not args.joint_cost or getattr(args, "impact_states", None)
+        or getattr(args, "recovery_pairs", False)
+    )):
+        raise ValueError("Low returns require full active cycles, agility and joint measurement")
     push = getattr(args, "propulsion", 0.)
     if not 0. <= push <= 6. or (push and (
         not args.agility or getattr(args, "impact_states", None) or getattr(args, "recovery_pairs", False)
@@ -1206,6 +1225,8 @@ if __name__ == "__main__":
     p.add_argument("--repeat", type=int, default=4)
     p.add_argument("--margin", type=float, default=0.17)
     p.add_argument("--agility", type=float, default=0.0)
+    p.add_argument("--lunge", type=float, default=0.,
+                   help="Credit forward running, low returns and measured braking")
     p.add_argument("--propulsion", type=float, default=0.,
                    help="PPO credit for measured simultaneous takeoff, a live smash and stable return")
     p.add_argument("--strength", type=float, default=1.0)

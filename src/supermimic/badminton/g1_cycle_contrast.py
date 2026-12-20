@@ -48,6 +48,23 @@ def alternate(logits, actions, physical, rng, *, path_only=False):
     return int(rng.choice(ids, p=weights / weights.sum()))
 
 
+def attack_alternative(features, logits, rng):
+    """Pair an attack with an alternative on the same incoming flight."""
+    from .g1_cycle_attack import eligible
+
+    active = eligible(features)
+    if logits.shape != active.shape or not np.isfinite(logits).all() or not len(active):
+        raise ValueError("Invalid attack logits")
+    ids = np.flatnonzero(active != active[logits.argmax()])
+    if not len(ids):
+        return None
+    scores = logits[ids].astype(float)
+    if rng.random() < .65:
+        return int(ids[scores.argmax()])
+    prob = np.exp((scores - scores.max()) / 1.35)
+    return int(rng.choice(ids, p=prob / prob.sum()))
+
+
 def identifiers(selected):
     return [
         (idx, tick, step.name if step else "") for _, tick, idx, _, step, *_ in selected for _ in DIRECTIONS
@@ -66,8 +83,9 @@ def observations(features, logits, prior):
 
 
 class Trial:
-    def __init__(self, index, seed, *, path_only=False):
+    def __init__(self, index, seed, *, path_only=False, attack_only=False):
         self.path_only = path_only
+        self.attack_only = attack_only
         self.index = index
         self.rng = np.random.default_rng([775613, seed])
         self.state = None
@@ -87,11 +105,14 @@ class Trial:
             raise ValueError("Require deterministic policies on the shared prefix")
         physical = identifiers(selected)
         if not self.replay:
-            other = alternate(logits, request, physical, self.rng, path_only=self.path_only)
+            if self.attack_only:
+                other = attack_alternative(x, logits, self.rng)
+            else:
+                other = alternate(logits, request, physical, self.rng, path_only=self.path_only)
             if other is None:
                 # On the first pass, seek the first eligible approach from
                 # the predetermined tick onward. Never consult later scores.
-                if self.path_only:
+                if self.path_only or self.attack_only:
                     self.index += 1
                 return k
             self.actions = [k, other]
@@ -109,6 +130,9 @@ class Trial:
         if not self.replay:
             self.state = (now, physical, tuple(v.copy() for v in compare))
             self.x = z[self.actions]
+            if self.attack_only:
+                self.options = x[self.actions, :WIDTH].copy()
+                self.gap = float(logits[k] - logits[self.actions[1]])
             return k
         stamp, routes, first = self.state
         if (
@@ -138,11 +162,27 @@ def label(row, index):
     return np.r_[state, won, min(4, progress) / 4.0, side_ok, -1.0 if long else float(completed)].astype("f")
 
 
+def movement(row, index):
+    """Retain misses, unstable landings and points with limited motion."""
+    from .g1_cycle_attack import forward_jump
+
+    d = row["decisions"][index]
+    c = row["cycles"][index] if index < len(row["cycles"]) else {}
+    side = d["side"]
+    limits = row["motor_audit"][side]
+    valid = (
+        limits["joint_excess_rad"] <= .1 and limits["self_depth_m"] <= .02
+        and limits["ground_depth_m"] <= .04 and row["side_ok"][side]
+    )
+    ahead = forward_jump(c)
+    return np.array([ahead, valid, ahead and valid, bool(c) and c["side"] == side], dtype=np.float32)
+
+
 def paired(job):
     from . import g1_cycle_match as match
 
-    key, seed, index, path_only = job
-    step = Trial(index, seed, path_only=path_only)
+    key, seed, index, path_only, *flags = job
+    step = Trial(index, seed, path_only=path_only, attack_only=bool(flags and flags[0]))
     for p in match._players:
         p.duel.intervention = step
     try:
@@ -167,7 +207,15 @@ def paired(job):
         for event, cmd in zip((ia, ib), step.actions, strict=True):
             if (event["duel_rank"], event["duel_steer"]) != divmod(cmd, len(DIRECTIONS)):
                 raise ValueError("A scheduled decision was replaced")
+        extra = {}
+        if step.attack_only:
+            extra = dict(
+                option=step.options,
+                gap=step.gap,
+                movement=np.stack([movement(a, index), movement(b, index)]),
+            )
         return dict(
+            **extra,
             x=step.x,
             y=np.stack([label(a, index), label(b, index)]),
             seed=seed,
@@ -193,6 +241,8 @@ def collect(args):
         or not cfg["position_sensor"]
         or cfg.get("duel_temperature")
         or cfg.get("decision_scale")
+        or (getattr(args, "attack_only", False)
+            and (not cfg.get("attack_offers") or args.path_only))
         or not 0 < args.chunk <= args.count
         or args.workers < 1
         or args.seed < 0
@@ -217,10 +267,13 @@ def collect(args):
     decisions = rng.choice([0, 1, 2, 3, 4, 5], size=args.count, p=[0.11, 0.17, 0.34, 0.19, 0.12, 0.07])
     if args.path_only:
         decisions = rng.choice([0, 1, 2, 3], size=args.count, p=[0.48, 0.13, 0.30, 0.09])
+    attack = getattr(args, "attack_only", False)
+    if attack:
+        decisions = rng.choice([0, 1, 2], size=args.count, p=[.82, .08, .10])
     with ProcessPoolExecutor(args.workers, mp_context=mp.get_context("fork")) as pool:
         for start in range(0, args.count, args.chunk):
             jobs = [
-                (keys[i % len(keys)], args.seed + i, int(decisions[i]), args.path_only)
+                (keys[i % len(keys)], args.seed + i, int(decisions[i]), args.path_only, attack)
                 for i in range(start, min(args.count, start + args.chunk))
             ]
             pairs = [z for z in pool.map(paired, jobs) if z is not None]
@@ -249,6 +302,7 @@ if __name__ == "__main__":
     parser.add_argument("--preset", required=True, type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--path-only", action="store_true", help="Require another stroke or preparation step")
+    parser.add_argument("--attack-only", action="store_true", help="Compare a reachable fast attack to another choice")
     parser.add_argument("--count", type=int, default=4096)
     parser.add_argument("--chunk", type=int, default=64)
     parser.add_argument("--workers", type=int, default=6)
